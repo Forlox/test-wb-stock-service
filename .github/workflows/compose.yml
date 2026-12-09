@@ -70,3 +70,58 @@ jobs:
       - name: Remove test containers and volume
         if: always()
         run: docker compose down --volumes --remove-orphans
+
+  runtime-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      COMPOSE_PROJECT_NAME: wb-runtime-ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare HTTPS WB simulator
+        run: |
+          mkdir -p "$RUNNER_TEMP/exchange"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$RUNNER_TEMP/wb.key" -out "$RUNNER_TEMP/wb.crt" -subj '/CN=host.docker.internal' -addext 'subjectAltName=DNS:host.docker.internal'
+          python tests/ci_wb_mock.py "$RUNNER_TEMP/wb.crt" "$RUNNER_TEMP/wb.key" "$RUNNER_TEMP/wb-trace.jsonl" &
+          cat > .env <<EOF
+          WB_CONTENT_API_URL=https://host.docker.internal:18443
+          WB_MARKETPLACE_API_URL=https://host.docker.internal:18443
+          WB_COMMON_API_URL=https://host.docker.internal:18443
+          WB_API_TOKEN=synthetic-ci-secret-marker
+          STOCKS_DIR=$RUNNER_TEMP/exchange
+          EOF
+          cat > "$RUNNER_TEMP/compose-mock.yaml" <<EOF
+          services:
+            app:
+              extra_hosts:
+                - "host.docker.internal:host-gateway"
+              environment:
+                SSL_CERT_FILE: /wb-test.crt
+              volumes:
+                - "$RUNNER_TEMP/wb.crt:/wb-test.crt:ro"
+          EOF
+      - name: Check scheduled recovery and HTML interface
+        run: |
+          docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" up --build -d
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/ | grep -q 'Файл отсутствует'; then break; fi
+            if [ "$attempt" -eq 30 ]; then exit 1; fi
+            sleep 1
+          done
+          printf 'баркод;остаток\n123;5\n' > "$RUNNER_TEMP/exchange/stocks.csv"
+          for attempt in $(seq 1 80); do
+            if test -s "$RUNNER_TEMP/wb-trace.jsonl" && curl -fsS http://127.0.0.1:8000/ | grep -q 'Обновлено: 1'; then break; fi
+            if [ "$attempt" -eq 80 ]; then exit 1; fi
+            sleep 1
+          done
+          python -c "import json,os; p=os.path.join(os.environ['RUNNER_TEMP'],'wb-trace.jsonl'); assert json.loads(open(p).readline()) == {'stocks':[{'chrtId':1,'amount':5}]}"
+      - name: Check one-shot command
+        run: |
+          docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" stop app
+          timeout 45s docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" run --rm --no-deps app python -m app
+      - name: Collect logs on failure
+        if: failure()
+        run: docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" logs --no-color | sed 's/synthetic-ci-secret-marker/[MASKED]/g'
+      - name: Clean up
+        if: always()
+        run: docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" down --volumes --remove-orphans
