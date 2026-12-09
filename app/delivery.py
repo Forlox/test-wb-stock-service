@@ -4,12 +4,13 @@ import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 import httpx
 
-from app.calculation import Calculation, StockHistory
+from app.calculation import Calculation, StockHistory, calculate
 from app.rate_limit import StockRateLimiter
 from app.wb_client import RequestContext, STOCK_BATCH_SIZE
 
@@ -23,6 +24,7 @@ class DeliveryStatus:
     pending: frozenset[int]
     skipped: int
     waiting: str | None
+    diagnostics: tuple
 
 
 class Delivery:
@@ -40,12 +42,33 @@ class Delivery:
         self.generation = None
         self.plan = None
         self.updated = set()
+        self.pending = set()
         self.waiting = None
         self._changed = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._size_locks = {}
+        self._workers = asyncio.Semaphore(workers)
+        self._active = set()
+        self._sending = set()
+        self._in_pass = False
+        self._source = None
 
     async def submit(self, generation: str, plan: Calculation) -> None:
+        self._source = None
+        await self._submit(generation, plan)
+
+    async def submit_intake(self, generation, intake, catalog):
+        self._source = (generation, intake, catalog)
+        await self._submit(generation, calculate(intake, catalog, self.history.known()))
+
+    async def _refresh_source(self):
+        if self._source:
+            generation, intake, catalog = self._source
+            recalculated = calculate(intake, catalog, self.history.known())
+            if recalculated != self.plan:
+                await self._submit(f'{generation}:{uuid.uuid4().hex}', recalculated)
+
+    async def _submit(self, generation: str, plan: Calculation) -> None:
         if not generation:
             raise ValueError('Нужен идентификатор выгрузки')
         async with self._state_lock:
@@ -65,17 +88,21 @@ class Delivery:
                     self.history.save_attempt(generation, plan)
             self.generation, self.plan = generation, plan
             self.updated = set()
+            self.pending = set(plan.amounts)
             self._changed.set()
             logger.info('Принята выгрузка %s', generation)
 
     def status(self) -> DeliveryStatus:
         amounts = self.plan.amounts if self.plan else {}
-        return DeliveryStatus(self.generation, frozenset(self.updated), frozenset(amounts.keys() - self.updated),
-                              len(self.plan.diagnostics) if self.plan else 0, self.waiting)
+        diagnostics = self.plan.diagnostics if self.plan else ()
+        skipped = {('size', size) for item in diagnostics for size in item.sizes if size not in amounts}
+        skipped.update(('barcode', item.barcode) for item in diagnostics if not item.sizes)
+        return DeliveryStatus(self.generation, frozenset(self.updated), frozenset(self.pending),
+                              len(skipped), self.waiting, diagnostics)
 
     def _record(self, batch_id, generation, amounts, state):
         with sqlite3.connect(self.path) as connection:
-            connection.execute('INSERT INTO delivery_batches VALUES (?, ?, ?, ?)',
+            connection.execute('INSERT INTO delivery_batches (batch_id, generation, amounts, state) VALUES (?, ?, ?, ?)',
                                (batch_id, generation, json.dumps(amounts), state))
 
     def _finish(self, batch_id, state):
@@ -96,36 +123,107 @@ class Delivery:
             raise
 
     async def reconcile(self):
-        for batch, generation, amounts in self._uncertain():
+        successful = True
+        mismatch = False
+        uncertain = self._uncertain()
+        all_sizes = sorted({size for _, _, amounts in uncertain for size in amounts})
+        history_changed = False
+        for offset in range(0, len(all_sizes), STOCK_BATCH_SIZE):
+            sizes = all_sizes[offset:offset + STOCK_BATCH_SIZE]
             await self.limiter.acquire()
             try:
-                actual = await self._call(self.client.get_stocks, list(amounts), RequestContext(generation, batch))
+                actual = await self._call(self.client.get_stocks, sizes, RequestContext(self.generation, 'reconcile'))
             except (httpx.HTTPError, ValueError) as error:
-                logger.warning('Сверка %s отложена: %s', batch, type(error).__name__)
-                return False, False
-            logger.info('Сверка %s: получено %d из %d размеров', batch, len(actual), len(amounts))
+                logger.warning('Сверка отложена: %s', type(error).__name__)
+                successful = False
+                continue
+            logger.info('Сверка: получено %d из %d размеров', len(actual), len(sizes))
+            with sqlite3.connect(self.path) as connection:
+                for batch, generation, amounts in uncertain:
+                    observed = {size: actual[size] for size in sizes if size in amounts and size in actual}
+                    if not set(sizes).intersection(amounts):
+                        continue
+                    connection.execute('UPDATE delivery_batches SET checked_at = ?, observed = ? WHERE batch_id = ?',
+                                       (datetime.now(timezone.utc).isoformat(), json.dumps(observed), batch))
+                    for size, value in observed.items():
+                        if value != amounts[size] or size in self._sending:
+                            continue
+                        row = connection.execute('SELECT contributions FROM stock_attempts WHERE attempt_id = ? AND size_id = ?',
+                                                 (generation, str(size))).fetchone()
+                        if row:
+                            for barcode, contribution in json.loads(row[0]).items():
+                                if contribution is not None:
+                                    cursor = connection.execute('INSERT OR IGNORE INTO synced_barcodes (barcode, size_id) VALUES (?, ?)', (barcode, str(size)))
+                                    history_changed = history_changed or cursor.rowcount > 0
             current = self.plan.amounts if self.plan else {}
-            if any(size in current and actual.get(size) != current[size] for size in amounts):
-                return True, True
+            mismatch = any(size in current and size not in self._sending and actual.get(size) != current[size] for size in sizes) or mismatch
+        if history_changed:
+            await self._refresh_source()
         # A read cannot prove that a timed-out request will not apply later.
-        return True, False
+        return successful, mismatch
+
+    async def _acquire_for_generation(self, generation):
+        if generation != self.generation or self._changed.is_set():
+            return False
+        acquire = asyncio.create_task(self.limiter.acquire())
+        self.waiting = 'ожидание лимита WB'
+        changed = asyncio.create_task(self._changed.wait())
+        try:
+            done, _ = await asyncio.wait((acquire, changed), return_when=asyncio.FIRST_COMPLETED)
+            return acquire in done and generation == self.generation and not self._changed.is_set()
+        finally:
+            for task in (acquire, changed):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(acquire, changed, return_exceptions=True)
+            if self.waiting == 'ожидание лимита WB':
+                self.waiting = None
+
+    async def _enter(self, resource, generation):
+        if generation != self.generation or self._changed.is_set():
+            return False
+        acquire = asyncio.create_task(resource.acquire())
+        changed = asyncio.create_task(self._changed.wait())
+        try:
+            done, _ = await asyncio.wait((acquire, changed), return_when=asyncio.FIRST_COMPLETED)
+            acquired = acquire in done and not acquire.cancelled() and acquire.exception() is None
+            if acquired and (generation != self.generation or self._changed.is_set()):
+                resource.release()
+                return False
+            return acquired
+        finally:
+            for task in (acquire, changed):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(acquire, changed, return_exceptions=True)
 
     async def _send(self, generation, amounts):
         locks = [self._size_locks.setdefault(size, asyncio.Lock()) for size in sorted(amounts)]
-        for lock in locks:
-            await lock.acquire()
+        acquired = []
+        sending = False
         try:
-            await self.limiter.acquire()
+            if not await self._enter(self._workers, generation):
+                return False
+            acquired.append(self._workers)
+            for lock in locks:
+                if not await self._enter(lock, generation):
+                    return False
+                acquired.append(lock)
+            if not await self._acquire_for_generation(generation):
+                return False
             async with self._state_lock:
                 if generation != self.generation or not self.allowed():
                     logger.info('Отмена пакета устаревшей или недопустимой выгрузки %s', generation)
                     return False
                 batch = uuid.uuid4().hex
                 self._record(batch, generation, amounts, 'sending')
+                self._sending.update(amounts)
+                sending = True
             try:
                 await self._call(self.client.put_stocks, amounts, RequestContext(generation, batch))
             except (httpx.HTTPError, ValueError) as error:
-                self._finish(batch, 'uncertain')
+                known_failure = isinstance(error, httpx.HTTPStatusError) and 400 <= error.response.status_code < 500
+                self._finish(batch, 'failed' if known_failure else 'uncertain')
                 logger.warning('Ошибка пакета %s: %s', batch, type(error).__name__)
                 return False
             pending = self.history.pending(generation)
@@ -136,12 +234,36 @@ class Delivery:
             async with self._state_lock:
                 if self.generation == generation:
                     self.updated.update(amounts)
+                    self.pending.difference_update(amounts)
+            if confirmed:
+                await self._refresh_source()
             return True
         finally:
-            for lock in reversed(locks):
-                lock.release()
+            if sending:
+                self._sending.difference_update(amounts)
+            for resource in reversed(acquired):
+                resource.release()
+
+    async def _monitor(self):
+        while True:
+            if self._uncertain():
+                _, mismatch = await self.reconcile()
+                if mismatch and not self._in_pass:
+                    logger.warning('Обнаружено расхождение WB, повтор актуальной выгрузки')
+                    if self.plan:
+                        self.pending.update(self.plan.amounts)
+                    self._changed.set()
+            await asyncio.sleep(self.retry_delay)
 
     async def run(self):
+        monitor = asyncio.create_task(self._monitor())
+        try:
+            await self._run()
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+    async def _run(self):
         while True:
             self._changed.clear()
             generation, plan = self.generation, self.plan
@@ -153,45 +275,40 @@ class Delivery:
                 self.waiting = 'нет допустимой свежей выгрузки'
                 await self._pause()
                 continue
-            self.waiting = 'сверка'
-            reconciled, _ = await self.reconcile()
-            if not reconciled:
-                await self._pause()
-                continue
-            if generation != self.generation:
-                continue
             ordered = sorted(plan.amounts, key=lambda size: (plan.amounts[size] != 0, size))
+            self._in_pass = True
             zero = [size for size in ordered if plan.amounts[size] == 0]
             nonzero = [size for size in ordered if plan.amounts[size] != 0]
             failed = False
             for group in (zero, nonzero):
                 batches = [{size: plan.amounts[size] for size in group[i:i + self.batch_size]}
                            for i in range(0, len(group), self.batch_size)]
-                for i in range(0, len(batches), self.workers):
-                    self.waiting = None
-                    results = await asyncio.gather(*(self._send(generation, batch) for batch in batches[i:i + self.workers]))
-                    if not all(results) or generation != self.generation:
+                self.waiting = None
+                jobs = [asyncio.create_task(self._send(generation, batch)) for batch in batches]
+                self._active.update(jobs)
+                for job in jobs:
+                    job.add_done_callback(self._active.discard)
+                if jobs:
+                    completion = asyncio.gather(*jobs, return_exceptions=True)
+                    changed = asyncio.create_task(self._changed.wait())
+                    done, _ = await asyncio.wait((completion, changed), return_when=asyncio.FIRST_COMPLETED)
+                    if changed in done and self._changed.is_set():
                         failed = True
-                        break
+                    else:
+                        results = await completion
+                        failed = not all(result is True for result in results)
+                    changed.cancel()
+                    await asyncio.gather(changed, return_exceptions=True)
                 if failed:
                     break
+            self._in_pass = False
             if failed:
                 self.waiting = 'ожидание повтора'
                 await self._pause()
             else:
                 self.waiting = None
                 logger.info('Выгрузка %s отправлена', generation)
-                if self._uncertain():
-                    while generation == self.generation and not self._changed.is_set():
-                        await self._pause()
-                        if self._changed.is_set():
-                            break
-                        ok, mismatch = await self.reconcile()
-                        if ok and mismatch:
-                            logger.warning('Обнаружено позднее изменение WB, повтор выгрузки %s', generation)
-                            break
-                else:
-                    await self._changed.wait()
+                await self._changed.wait()
 
     async def _pause(self):
         try:

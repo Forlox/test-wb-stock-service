@@ -2,11 +2,13 @@ import asyncio
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 
 import httpx
 
 from app.calculation import Calculation
 from app.delivery import Delivery
+from app.intake import FileCheck, Intake
 from app.rate_limit import StockRateLimiter
 from app.storage import initialize_database
 
@@ -104,7 +106,7 @@ def test_interrupted_batch_is_read_after_restart(tmp_path):
         path = tmp_path / 'state.db'
         initialize_database(path)
         with sqlite3.connect(path) as connection:
-            connection.execute('INSERT INTO delivery_batches VALUES (?, ?, ?, ?)', ('b', 'old', '{"1": 8}', 'sending'))
+            connection.execute('INSERT INTO delivery_batches (batch_id, generation, amounts, state) VALUES (?, ?, ?, ?)', ('b', 'old', '{"1": 8}', 'sending'))
         client = FakeWB()
         client.stocks[1] = 8
         delivery = Delivery(path, client, lambda: True, limiter=StockRateLimiter(.001))
@@ -199,6 +201,103 @@ def test_requests_can_overlap(tmp_path):
         try:
             await wait_for(lambda: delivery.status().updated == {1, 2})
         finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_slow_old_request_does_not_block_independent_new_zero(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        entered, release = threading.Event(), threading.Event()
+        original = client.put_stocks
+
+        def delayed(amounts, context):
+            if context.run == 'old':
+                entered.set()
+                release.wait(timeout=3)
+            original(amounts, context)
+
+        client.put_stocks = delayed
+        delivery = Delivery(path, client, lambda: True, workers=2, batch_size=1,
+                            limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit('old', calculation({1: 8}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(entered.is_set)
+            await delivery.submit('new', calculation({2: 0}))
+            await wait_for(lambda: client.stocks.get(2) == 0)
+            assert not release.is_set()
+        finally:
+            release.set()
+            await wait_for(lambda: not delivery._active)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_failed_reconciliation_does_not_block_new_delivery(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        with sqlite3.connect(path) as connection:
+            connection.execute('INSERT INTO delivery_batches (batch_id, generation, amounts, state) VALUES (?, ?, ?, ?)', ('b', 'old', '{"1": 8}', 'sending'))
+        client = FakeWB()
+
+        def read_fails(sizes, context):
+            raise httpx.ReadTimeout('read unavailable')
+
+        client.get_stocks = read_fails
+        delivery = Delivery(path, client, lambda: True, limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit('new', calculation({2: 0}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(lambda: client.stocks.get(2) == 0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_timeout_then_missing_barcode_recalculates_zero(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        failed, allow_read = threading.Event(), threading.Event()
+        original_put, original_get = client.put_stocks, client.get_stocks
+
+        def put(amounts, context):
+            if context.run == 'old':
+                client.stocks.update(amounts)
+                failed.set()
+                raise httpx.ReadTimeout('response lost')
+            original_put(amounts, context)
+
+        def read(sizes, context):
+            allow_read.wait(timeout=3)
+            return original_get(sizes, context)
+
+        client.put_stocks, client.get_stocks = put, read
+        now = datetime.now(timezone.utc)
+        def intake(stocks):
+            return Intake(FileCheck(None, now, now, None), stocks, ())
+        delivery = Delivery(path, client, lambda: True, limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit_intake('old', intake({'a': 8}), {'a': {1}, 'b': {2}})
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(failed.is_set)
+            await delivery.submit_intake('new', intake({'b': 1}), {'a': {1}, 'b': {2}})
+            allow_read.set()
+            await wait_for(lambda: client.stocks.get(1) == 0)
+            assert delivery.history.known()['a'] == 1
+        finally:
+            allow_read.set()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
