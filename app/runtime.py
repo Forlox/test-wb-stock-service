@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -40,30 +41,38 @@ class Runtime:
         self.catalog_task = None
         self.last_pass = None
         self.previous = {}
+        self.state_lock = threading.Lock()
         self.delivery = Delivery(settings.database_path, self.client, self.allowed, retry_delay=retry_delay)
 
     def allowed(self):
-        if self.input_reason or self.intake is None or self.accepted_id != self.current_id:
-            return False
+        with self.state_lock:
+            intake = self.intake
+            generation = self.current_id
+            if self.input_reason or intake is None or self.accepted_id != generation:
+                return False
         check = check_file(self.path, now)
-        if check.reason:
-            self.input_reason = check.reason
-        return check.reason is None and check.modified_at == self.intake.check.modified_at
+        with self.state_lock:
+            current = generation == self.current_id and intake is self.intake and self.accepted_id == generation
+            if check.reason and current:
+                self.input_reason = check.reason
+            return current and not self.input_reason and check.reason is None and check.modified_at == intake.check.modified_at
 
     async def tick(self):
         result = await asyncio.to_thread(read_stocks, self.path, now)
         self.last_pass = now()
         if result.check.reason:
-            self.input_reason = result.check.reason
+            with self.state_lock:
+                self.input_reason = result.check.reason
             self.save_status()
             return
         payload = {'modified': iso(result.check.modified_at), 'stocks': result.stocks,
                    'errors': [asdict(error) for error in result.errors]}
         generation = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         if generation != self.current_id or self.input_reason:
-            self.current_id = generation
-            self.intake = result
-            self.input_reason = None
+            with self.state_lock:
+                self.current_id = generation
+                self.intake = result
+                self.input_reason = None
             if self.catalog_task:
                 self.catalog_task.cancel()
             self.catalog_task = asyncio.create_task(self.submit(result, generation))
@@ -80,7 +89,8 @@ class Runtime:
             if generation != self.current_id or self.input_reason:
                 return
             await self.delivery.submit_intake(generation, intake, catalog)
-            self.accepted_id = generation
+            with self.state_lock:
+                self.accepted_id = generation
             return
 
     def save_status(self):
@@ -120,14 +130,20 @@ class Runtime:
                     await self.tick()
                     next_tick = loop.time() + self.interval
                 self.save_status()
-                checked = self.delivery.last_clean_reconciliation_started
-                response = self.delivery.last_response_at
-                reconciled = not self.delivery._uncertain() or (checked is not None and (response is None or checked >= response))
-                if once and self.accepted_id and self.accepted_id == self.current_id and self.allowed() and self.delivery.completed_generation == self.delivery.generation and not self.delivery.pending and not self.delivery._in_pass and reconciled:
-                    return
+                if once and self.accepted_id and self.accepted_id == self.current_id and self.allowed() and self.delivery.completed_generation == self.delivery.generation and not self.delivery.pending and not self.delivery._in_pass:
+                    checked = self.delivery.last_clean_reconciliation_started
+                    response = self.delivery.last_response_at
+                    with sqlite3.connect(self.settings.database_path) as connection:
+                        uncertain = connection.execute("SELECT 1 FROM delivery_batches WHERE state IN ('sending', 'uncertain') LIMIT 1").fetchone()
+                    if not uncertain or (checked is not None and (response is None or checked >= response)):
+                        return
                 if delivery_task.done():
                     await delivery_task
                     raise RuntimeError('Координатор отправки остановился')
+                if self.catalog_task and self.catalog_task.done() and not self.catalog_task.cancelled():
+                    error = self.catalog_task.exception()
+                    if error:
+                        raise RuntimeError('Обработка каталога остановилась') from error
                 await asyncio.sleep(min(0.25, max(0.01, next_tick - loop.time())))
         finally:
             if self.catalog_task:

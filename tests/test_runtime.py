@@ -1,11 +1,15 @@
 import asyncio
+import threading
 from pathlib import Path
 
 import httpx
+import pytest
 
 from app.config import Settings
 from app.runtime import Runtime, read_status
 from app.storage import initialize_database
+from app.intake import read_stocks
+from app.runtime import now
 
 
 class FakeWB:
@@ -149,3 +153,50 @@ def test_file_removed_after_batch_record_cancels_before_http(tmp_path):
 
     asyncio.run(run())
     assert client.calls == []
+
+
+def test_slow_freshness_check_cannot_authorize_new_generation(tmp_path, monkeypatch):
+    import app.runtime as runtime_module
+
+    source = tmp_path / 'stocks.csv'
+    source.write_text('баркод;остаток\n123;5\n', encoding='utf-8')
+    runtime = Runtime(settings(tmp_path), client=FakeWB())
+    runtime.intake = read_stocks(source, now)
+    runtime.current_id = runtime.accepted_id = 'old'
+    runtime.input_reason = None
+    original = runtime_module.check_file
+    entered, resume = threading.Event(), threading.Event()
+
+    def delayed(*args):
+        entered.set()
+        assert resume.wait(2)
+        return original(*args)
+
+    monkeypatch.setattr(runtime_module, 'check_file', delayed)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(runtime.allowed()))
+    thread.start()
+    assert entered.wait(2)
+    source.write_text('баркод;остаток\n123;0\n', encoding='utf-8')
+    runtime.intake = read_stocks(source, now)
+    runtime.current_id = runtime.accepted_id = 'new'
+    resume.set()
+    thread.join(2)
+    assert result == [False]
+    assert runtime.input_reason is None
+
+
+def test_unexpected_catalog_processing_error_stops_runtime(tmp_path):
+    (tmp_path / 'stocks.csv').write_text('баркод;остаток\n123;5\n', encoding='utf-8')
+    runtime = Runtime(settings(tmp_path), client=FakeWB(), interval=0.05)
+
+    async def broken_submit(*args):
+        raise RuntimeError('synthetic failure')
+
+    runtime.delivery.submit_intake = broken_submit
+
+    async def run():
+        with pytest.raises(RuntimeError, match='каталога'):
+            await asyncio.wait_for(runtime.run(), timeout=3)
+
+    asyncio.run(run())

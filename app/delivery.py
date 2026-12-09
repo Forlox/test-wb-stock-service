@@ -58,7 +58,7 @@ class Delivery:
         self.last_response_at = None
         self.last_checked_at = None
         self.completed_generation = None
-        self.last_error = None
+        self.last_error = {}
         self.last_clean_reconciliation_started = None
 
     async def submit(self, generation: str, plan: Calculation) -> None:
@@ -125,7 +125,7 @@ class Delivery:
                     connection.execute('INSERT OR IGNORE INTO delivery_sources VALUES (?, ?)', (source[0], source_digest))
             self.generation, self.plan = generation, plan
             self.completed_generation = None
-            self.last_error = None
+            self.last_error = {}
             self._source = source
             self.updated = set()
             self.pending = set(plan.amounts)
@@ -278,7 +278,7 @@ class Delivery:
                 sending = True
             try:
                 def send_if_allowed():
-                    if generation != self.generation or not self.allowed():
+                    if generation != self.generation or not self.allowed() or generation != self.generation:
                         return False
                     self.client.put_stocks(amounts, RequestContext(generation, batch))
                     return True
@@ -291,7 +291,8 @@ class Delivery:
                 self._finish(batch, 'failed' if known_failure else 'uncertain')
                 logger.warning('Ошибка пакета %s: %s', batch, type(error).__name__)
                 if generation == self.generation:
-                    self.last_error = f'Ошибка WB: {type(error).__name__}; размеры: {sorted(amounts)}'
+                    reason = f'HTTP {error.response.status_code}' if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
+                    self.last_error.update({size: reason for size in amounts})
                 return False
             self.last_response_at = datetime.now(timezone.utc)
             pending = self.history.pending(generation)
@@ -303,6 +304,8 @@ class Delivery:
                 if self.generation == generation:
                     self.updated.update(amounts)
                     self.pending.difference_update(amounts)
+                    for size in amounts:
+                        self.last_error.pop(size, None)
             if confirmed:
                 await self._refresh_source()
             return True
@@ -390,7 +393,7 @@ class Delivery:
                 await self._pause()
             else:
                 self.waiting = None
-                self.last_error = None
+                self.last_error = {}
                 self.completed_generation = generation
                 logger.info('Выгрузка %s отправлена', generation)
                 await self._changed.wait()
