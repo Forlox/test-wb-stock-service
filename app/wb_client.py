@@ -23,6 +23,17 @@ class ProtocolError(ValueError):
     pass
 
 
+class MaskFilter(logging.Filter):
+    def __init__(self, mask):
+        super().__init__()
+        self.mask = mask
+
+    def filter(self, record):
+        record.msg = self.mask(record.getMessage())
+        record.args = ()
+        return True
+
+
 class LoggingTransport(httpx.BaseTransport):
     def __init__(self, token: str, transport: httpx.BaseTransport | None = None):
         self.transport = transport or httpx.HTTPTransport()
@@ -39,9 +50,14 @@ class LoggingTransport(httpx.BaseTransport):
         logger.info('%s', self.mask(f'WB request context={context!r} method={request.method} url={request.url} headers={list(request.headers.multi_items())!r} body={request.read()!r}'))
         try:
             response = self.transport.handle_request(request)
-            body = response.read()
-        except httpx.TransportError as error:
+        except httpx.RequestError as error:
             logger.warning('%s', self.mask(f'WB response context={context!r} absent error={type(error).__name__}: {error}'))
+            raise
+        try:
+            body = response.read()
+        except httpx.RequestError as error:
+            logger.warning('%s', self.mask(f'WB response context={context!r} status={response.status_code} headers={list(response.headers.multi_items())!r} body_read_error={type(error).__name__}: {error}'))
+            response.close()
             raise
         logger.info('%s', self.mask(f'WB response context={context!r} status={response.status_code} headers={list(response.headers.multi_items())!r} body={body!r}'))
         return response
@@ -54,7 +70,9 @@ class WBClient:
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None, timeout: float = 30):
         self.content_url = settings.content_url.rstrip('/')
         self.marketplace_url = settings.marketplace_url.rstrip('/')
-        self.client = httpx.Client(headers={'Authorization': settings.token}, transport=LoggingTransport(settings.token, transport), timeout=timeout, follow_redirects=False)
+        self.transport = LoggingTransport(settings.token, transport)
+        logging.getLogger('httpx').addFilter(MaskFilter(self.transport.mask))
+        self.client = httpx.Client(headers={'Authorization': settings.token}, transport=self.transport, timeout=timeout, follow_redirects=False)
 
     def close(self) -> None:
         self.client.close()
@@ -66,8 +84,12 @@ class WBClient:
         self.close()
 
     def _request(self, method: str, url: str, body: dict, context: RequestContext | None):
-        response = self.client.request(method, url, json=body, extensions={'wb_context': context})
-        response.raise_for_status()
+        try:
+            response = self.client.request(method, url, json=body, extensions={'wb_context': context})
+        except httpx.RequestError as error:
+            raise type(error)(self.transport.mask(str(error)), request=error.request) from None
+        if not response.is_success:
+            raise httpx.HTTPStatusError(f'WB HTTP {response.status_code}', request=response.request, response=response) from None
         return response
 
     def catalog(self, context: RequestContext | None = None) -> dict[str, set[int]]:
@@ -83,6 +105,8 @@ class WBClient:
                 if not isinstance(cards, list) or type(total) is not int or not 0 <= total <= CATALOG_PAGE_SIZE or total != len(cards):
                     raise ValueError()
                 for card in cards:
+                    if not isinstance(card['sizes'], list):
+                        raise ValueError()
                     for size in card['sizes']:
                         chrt_id, skus = size['chrtID'], size['skus']
                         if type(chrt_id) is not int or chrt_id <= 0 or not isinstance(skus, list) or any(not isinstance(sku, str) or not sku for sku in skus):

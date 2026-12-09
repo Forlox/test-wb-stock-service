@@ -85,3 +85,33 @@ def test_bad_catalog_and_stock_response_fail_closed(settings):
     with WBClient(settings, httpx.MockTransport(lambda request: httpx.Response(200, json={'stocks': [{'chrtId': 2, 'amount': 0}]}))) as client:
         with pytest.raises(ProtocolError):
             client.get_stocks([1])
+
+
+def test_httpx_log_and_exception_do_not_reveal_token(settings, caplog):
+    from dataclasses import replace
+    settings = replace(settings, marketplace_url='https://market.example/' + settings.token)
+    def respond(request):
+        return httpx.Response(429, headers={'location': 'https://market.example/' + settings.token})
+    with caplog.at_level(logging.INFO):
+        with WBClient(settings, httpx.MockTransport(respond)) as client:
+            with pytest.raises(httpx.HTTPStatusError) as error:
+                client.get_stocks([1])
+            logging.getLogger('test').exception('failure', exc_info=error.value)
+    assert settings.token not in caplog.text
+
+
+def test_invalid_sizes_fail_closed(settings):
+    for sizes in ({}, ''):
+        body = {'cards': [{'sizes': sizes}], 'cursor': {'total': 1}}
+        with WBClient(settings, httpx.MockTransport(lambda request: httpx.Response(200, json=body))) as client:
+            with pytest.raises(ProtocolError):
+                client.catalog()
+
+
+def test_body_decode_error_logs_received_status(settings, caplog):
+    with caplog.at_level(logging.INFO):
+        with WBClient(settings, httpx.MockTransport(lambda request: httpx.Response(503, headers={'Content-Encoding': 'gzip'}, stream=httpx.ByteStream(b'broken')))) as client:
+            with pytest.raises(httpx.DecodingError):
+                client.get_stocks([1])
+    assert 'status=503' in caplog.text
+    assert 'body_read_error=DecodingError' in caplog.text
