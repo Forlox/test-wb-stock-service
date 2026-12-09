@@ -1,0 +1,68 @@
+name: Compose smoke test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: wb-stock-ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare synthetic configuration
+        run: |
+          mkdir -p "$RUNNER_TEMP/wb-exchange"
+          cat > .env <<EOF
+          WB_CONTENT_API_URL=https://content.example
+          WB_MARKETPLACE_API_URL=https://marketplace.example
+          WB_COMMON_API_URL=https://common.example
+          WB_API_TOKEN=synthetic-ci-secret-marker
+          STOCKS_DIR=$RUNNER_TEMP/wb-exchange
+          EOF
+      - name: Build and start
+        run: docker compose up --build -d
+      - name: Check status and write SQLite marker
+        run: |
+          for attempt in $(seq 1 30); do
+            if response=$(curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8000/) && grep -Fq 'Статус остатков' <<< "$response"; then break; fi
+            if [ "$attempt" -eq 30 ]; then exit 1; fi
+            sleep 1
+          done
+          docker compose exec -T app python -c "import sqlite3; c=sqlite3.connect('file:/data/service.sqlite3?mode=rw', uri=True); assert c.execute('PRAGMA user_version').fetchone() == (1,); c.execute('CREATE TABLE ci_marker (value TEXT)'); c.execute('INSERT INTO ci_marker VALUES (?)', ('persisted',)); c.commit()"
+      - name: Recreate and verify persistent state
+        run: |
+          docker compose up -d --force-recreate
+          for attempt in $(seq 1 30); do
+            if response=$(curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8000/) && grep -Fq 'Статус остатков' <<< "$response"; then break; fi
+            if [ "$attempt" -eq 30 ]; then exit 1; fi
+            sleep 1
+          done
+          docker compose exec -T app python -c "import sqlite3; c=sqlite3.connect('file:/data/service.sqlite3?mode=ro', uri=True); assert c.execute('SELECT value FROM ci_marker').fetchone() == ('persisted',)"
+      - name: Check configuration error and secret masking
+        run: |
+          set +e
+          timeout --kill-after=5s 20s docker compose run --rm --no-deps -e WB_CONTENT_API_URL='https://synthetic-ci-secret-marker:invalid@example.com' app > "$RUNNER_TEMP/config-error.log" 2>&1
+          result=$?
+          set -e
+          test "$result" -ne 0
+          test "$result" -ne 124
+          grep -Fq 'Некорректный адрес в настройке WB_CONTENT_API_URL' "$RUNNER_TEMP/config-error.log"
+          if grep -Fq 'synthetic-ci-secret-marker' "$RUNNER_TEMP/config-error.log"; then
+            echo 'Synthetic secret leaked into error log'
+            exit 1
+          fi
+      - name: Collect diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color | sed 's/synthetic-ci-secret-marker/[MASKED]/g'
+          if [ -f "$RUNNER_TEMP/config-error.log" ]; then sed 's/synthetic-ci-secret-marker/[MASKED]/g' "$RUNNER_TEMP/config-error.log"; fi
+      - name: Remove test containers and volume
+        if: always()
+        run: docker compose down --volumes --remove-orphans
