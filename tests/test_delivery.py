@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timezone
 
 import httpx
+import pytest
 
 from app.calculation import Calculation
 from app.delivery import Delivery
@@ -300,5 +301,87 @@ def test_timeout_then_missing_barcode_recalculates_zero(tmp_path):
             allow_read.set()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_locked_old_size_does_not_block_independent_size_in_new_batch(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        entered, release = threading.Event(), threading.Event()
+        original = client.put_stocks
+
+        def delayed(amounts, context):
+            if context.run == 'old':
+                entered.set()
+                release.wait(timeout=3)
+            original(amounts, context)
+
+        client.put_stocks = delayed
+        delivery = Delivery(path, client, lambda: True, workers=2, batch_size=1000,
+                            limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit('old', calculation({1: 8}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(entered.is_set)
+            await delivery.submit('new', calculation({1: 0, 2: 0}))
+            await wait_for(lambda: client.stocks.get(2) == 0)
+            assert not release.is_set()
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_rejected_intake_does_not_replace_source(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        delivery = Delivery(path, FakeWB(), lambda: True)
+        now = datetime.now(timezone.utc)
+        valid = Intake(FileCheck(None, now, now, None), {'a': 1}, ())
+        invalid = Intake(FileCheck('invalid_header', now, now, None), {}, ())
+        await delivery.submit_intake('one', valid, {'a': {1}})
+        source = delivery._source
+        with pytest.raises(ValueError):
+            await delivery.submit_intake('bad', invalid, {'a': {1}})
+        assert delivery._source is source
+        with pytest.raises(ValueError):
+            await delivery.submit_intake('one', valid, {'a': {2}})
+        assert delivery._source is source
+
+    asyncio.run(run())
+
+
+def test_stop_waits_for_inflight_and_cancels_unsent(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        entered, release = threading.Event(), threading.Event()
+        original = client.put_stocks
+
+        def delayed(amounts, context):
+            entered.set()
+            release.wait(timeout=3)
+            original(amounts, context)
+
+        client.put_stocks = delayed
+        delivery = Delivery(path, client, lambda: True, workers=1, batch_size=1,
+                            limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit('one', calculation({1: 1, 2: 2}))
+        task = asyncio.create_task(delivery.run())
+        await wait_for(entered.is_set)
+        task.cancel()
+        await asyncio.sleep(.03)
+        assert not task.done()
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        assert len(client.calls) == 1
+        assert not delivery._active
 
     asyncio.run(run())

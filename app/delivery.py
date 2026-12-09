@@ -52,29 +52,34 @@ class Delivery:
         self._sending = set()
         self._in_pass = False
         self._source = None
+        self._stopping = False
+        self._stop_monitor = asyncio.Event()
 
     async def submit(self, generation: str, plan: Calculation) -> None:
-        self._source = None
-        await self._submit(generation, plan)
+        await self._submit(generation, plan, None)
 
     async def submit_intake(self, generation, intake, catalog):
-        self._source = (generation, intake, catalog)
-        await self._submit(generation, calculate(intake, catalog, self.history.known()))
+        plan = calculate(intake, catalog, self.history.known())
+        await self._submit(generation, plan, (generation, intake, catalog))
 
     async def _refresh_source(self):
         if self._source:
-            generation, intake, catalog = self._source
+            source = self._source
+            generation, intake, catalog = source
             recalculated = calculate(intake, catalog, self.history.known())
             if recalculated != self.plan:
-                await self._submit(f'{generation}:{uuid.uuid4().hex}', recalculated)
+                await self._submit(f'{generation}:{uuid.uuid4().hex}', recalculated, source, expected_source=source)
 
-    async def _submit(self, generation: str, plan: Calculation) -> None:
+    async def _submit(self, generation: str, plan: Calculation, source, *, expected_source=None) -> None:
         if not generation:
             raise ValueError('Нужен идентификатор выгрузки')
         async with self._state_lock:
+            if expected_source is not None and self._source is not expected_source:
+                return
             if generation == self.generation:
                 if plan != self.plan:
                     raise ValueError('Идентификатор выгрузки уже используется')
+                self._source = source
                 return
             if plan.amounts:
                 with sqlite3.connect(self.path) as connection:
@@ -87,6 +92,7 @@ class Delivery:
                 else:
                     self.history.save_attempt(generation, plan)
             self.generation, self.plan = generation, plan
+            self._source = source
             self.updated = set()
             self.pending = set(plan.amounts)
             self._changed.set()
@@ -163,7 +169,7 @@ class Delivery:
         return successful, mismatch
 
     async def _acquire_for_generation(self, generation):
-        if generation != self.generation or self._changed.is_set():
+        if self._stopping or generation != self.generation or self._changed.is_set():
             return False
         acquire = asyncio.create_task(self.limiter.acquire())
         self.waiting = 'ожидание лимита WB'
@@ -180,7 +186,7 @@ class Delivery:
                 self.waiting = None
 
     async def _enter(self, resource, generation):
-        if generation != self.generation or self._changed.is_set():
+        if self._stopping or generation != self.generation or self._changed.is_set():
             return False
         acquire = asyncio.create_task(resource.acquire())
         changed = asyncio.create_task(self._changed.wait())
@@ -202,17 +208,17 @@ class Delivery:
         acquired = []
         sending = False
         try:
-            if not await self._enter(self._workers, generation):
-                return False
-            acquired.append(self._workers)
             for lock in locks:
                 if not await self._enter(lock, generation):
                     return False
                 acquired.append(lock)
+            if not await self._enter(self._workers, generation):
+                return False
+            acquired.append(self._workers)
             if not await self._acquire_for_generation(generation):
                 return False
             async with self._state_lock:
-                if generation != self.generation or not self.allowed():
+                if self._stopping or generation != self.generation or not self.allowed():
                     logger.info('Отмена пакета устаревшей или недопустимой выгрузки %s', generation)
                     return False
                 batch = uuid.uuid4().hex
@@ -245,7 +251,7 @@ class Delivery:
                 resource.release()
 
     async def _monitor(self):
-        while True:
+        while not self._stop_monitor.is_set():
             if self._uncertain():
                 _, mismatch = await self.reconcile()
                 if mismatch and not self._in_pass:
@@ -253,15 +259,24 @@ class Delivery:
                     if self.plan:
                         self.pending.update(self.plan.amounts)
                     self._changed.set()
-            await asyncio.sleep(self.retry_delay)
+            try:
+                await asyncio.wait_for(self._stop_monitor.wait(), timeout=self.retry_delay)
+            except TimeoutError:
+                pass
 
     async def run(self):
+        self._stopping = False
+        self._stop_monitor.clear()
         monitor = asyncio.create_task(self._monitor())
         try:
             await self._run()
         finally:
-            monitor.cancel()
+            self._stopping = True
+            self._changed.set()
+            self._stop_monitor.set()
             await asyncio.gather(monitor, return_exceptions=True)
+            if self._active:
+                await asyncio.gather(*self._active, return_exceptions=True)
 
     async def _run(self):
         while True:
@@ -281,8 +296,10 @@ class Delivery:
             nonzero = [size for size in ordered if plan.amounts[size] != 0]
             failed = False
             for group in (zero, nonzero):
-                batches = [{size: plan.amounts[size] for size in group[i:i + self.batch_size]}
-                           for i in range(0, len(group), self.batch_size)]
+                available = [size for size in group if not self._size_locks.get(size, asyncio.Lock()).locked()]
+                blocked = [size for size in group if size not in available]
+                batches = [{size: plan.amounts[size] for size in part[i:i + self.batch_size]}
+                           for part in (available, blocked) for i in range(0, len(part), self.batch_size)]
                 self.waiting = None
                 jobs = [asyncio.create_task(self._send(generation, batch)) for batch in batches]
                 self._active.update(jobs)
