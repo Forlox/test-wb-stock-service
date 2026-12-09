@@ -67,3 +67,39 @@ def test_valid_prefix_is_accepted(tmp_path):
     result = read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\n001;3\n'))
     assert result.check.reason is None
     assert result.stocks == {'001': 3}
+
+
+def test_blank_lines_are_empty(tmp_path):
+    assert read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\n\n')).check.reason == 'empty'
+
+
+def test_oversized_quantity_does_not_stop_other_rows(tmp_path):
+    result = read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\n1;' + '9' * 5000 + '\n2;4\n'))
+    assert result.stocks == {'2': 4}
+    assert result.errors[0].reason == 'invalid_quantity'
+    assert len(result.errors[0].values[0].raw) == 5000
+
+
+def test_directory_is_not_fresh_file(tmp_path):
+    os.utime(tmp_path, (NOW.timestamp(), NOW.timestamp()))
+    assert check_file(tmp_path, lambda: NOW).reason == 'read_error'
+
+
+def test_malformed_duplicate_keeps_original_value(tmp_path):
+    result = read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\nA;1\nA;2\nA;3;garbage\n'))
+    assert not result.stocks
+    assert [(e.reason, [(v.line, v.raw) for v in e.values]) for e in result.errors] == [
+        ('invalid_row', [(4, '3;garbage')]),
+        ('conflicting_duplicates', [(2, '1'), (3, '2')]),
+    ]
+
+
+def test_malformed_header_is_format_error(tmp_path):
+    assert read(prepare(tmp_path / 'stocks.csv', '"баркод;остаток')).check.reason == 'invalid_header'
+
+
+def test_intake_logs_age_and_error_count(tmp_path, caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\nA;1\nA;2\nA;3;garbage\n'))
+    assert 'возраст 0:00:00, ошибок строк 3' in caplog.text
