@@ -28,7 +28,7 @@ class Calculation:
 def calculate(intake: Intake, catalog: dict[str, set[int]], history: dict[str, int]) -> Calculation:
     if intake.check.reason is not None:
         raise ValueError('Отклонённая выгрузка не может использоваться для расчёта')
-    diagnostics = [Diagnostic(e.barcode, e.reason, e.values) for e in intake.errors]
+    diagnostics = [Diagnostic(e.barcode, e.reason, e.values, tuple(sorted(set(catalog.get(e.barcode, set())) | ({history[e.barcode]} if e.barcode in history else set())))) for e in intake.errors]
     invalid = {e.barcode for e in intake.errors if e.barcode.strip()}
     present = set(intake.stocks) | invalid
     blocked = set()
@@ -36,17 +36,18 @@ def calculate(intake: Intake, catalog: dict[str, set[int]], history: dict[str, i
     for barcode in sorted(present | set(history)):
         sizes = set(catalog.get(barcode, set()))
         previous = history.get(barcode)
+        if barcode not in present and previous is not None:
+            diagnostics.append(Diagnostic(barcode, 'Строка исчезла из свежей выгрузки, остаток баркода принят за 0', sizes=(previous,)))
         if len(sizes) != 1:
             if previous is not None:
                 blocked.add(previous)
             blocked.update(sizes)
             reason = 'баркод не найден в WB' if not sizes else 'неоднозначный баркод в каталоге WB'
-            diagnostics.append(Diagnostic(barcode, reason, sizes=tuple(sorted(sizes))))
+            diagnostics.append(Diagnostic(barcode, reason, sizes=tuple(sorted(sizes | ({previous} if previous is not None else set())))))
             continue
         size = next(iter(sizes))
-        if previous is not None and previous != size:
-            blocked.add(previous)
-            blocked.add(size)
+        if previous is not None and previous != size and barcode not in intake.stocks:
+            blocked.update((previous, size))
             diagnostics.append(Diagnostic(barcode, 'изменилось соответствие размера WB', sizes=(previous, size)))
             continue
         if barcode in invalid:
@@ -55,7 +56,6 @@ def calculate(intake: Intake, catalog: dict[str, set[int]], history: dict[str, i
             contributions[size][barcode] = intake.stocks[barcode]
         else:
             contributions[size][barcode] = None
-            diagnostics.append(Diagnostic(barcode, 'Строка исчезла из свежей выгрузки, остаток баркода принят за 0', sizes=(size,)))
     amounts = {size: sum(value for value in barcodes.values() if value is not None) for size, barcodes in contributions.items() if size not in blocked}
     included = {size: contributions[size] for size in amounts}
     logger.info('Расчёт: размеров %d, пропущено размеров %d, диагностик %d', len(amounts), len(blocked), len(diagnostics))

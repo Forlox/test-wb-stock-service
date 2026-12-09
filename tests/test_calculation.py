@@ -82,3 +82,28 @@ def test_catalog_changes_do_not_update_unknown_previous_size(history):
     plan = calculate(intake({'b': 5}), {'a': {2, 3}, 'b': {1}}, {'a': 1})
     assert plan.amounts == {}
     assert any(d.barcode == 'a' and 'неоднозначный' in d.reason for d in plan.diagnostics)
+
+
+def test_returned_barcode_updates_changed_mapping(history):
+    first = calculate(intake({'a': 8}), {'a': {1}}, {})
+    history.save_attempt('first', first)
+    history.confirm('first', {1})
+    plan = calculate(intake({'a': 6, 'b': 5, 'c': 4}), {'a': {2}, 'b': {2}, 'c': {1}}, history.known())
+    assert plan.amounts == {1: 4, 2: 11}
+    history.save_attempt('changed', plan)
+    history.confirm('changed', {2})
+    assert history.known()['a'] == 2
+
+
+def test_missing_history_warning_survives_catalog_loss():
+    result = calculate(intake({'b': 1}), {'b': {2}}, {'a': 1})
+    assert result.amounts == {2: 1}
+    assert any(d.barcode == 'a' and 'исчезла' in d.reason and d.sizes == (1,) for d in result.diagnostics)
+    assert any(d.barcode == 'a' and 'не найден' in d.reason and d.sizes == (1,) for d in result.diagnostics)
+
+
+def test_invalid_row_identifies_blocked_size():
+    error = RowError('a', 'invalid_quantity', (RowValue(2, 'н/д'),))
+    result = calculate(intake({'b': 5}, [error]), {'a': {1}, 'b': {1}}, {})
+    assert result.amounts == {}
+    assert result.diagnostics[0].sizes == (1,)
