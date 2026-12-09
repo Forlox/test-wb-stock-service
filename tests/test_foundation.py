@@ -1,0 +1,81 @@
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import ConfigurationError, load_settings
+from app.main import app
+from app.storage import initialize_database
+
+
+@pytest.fixture
+def settings_env(monkeypatch, tmp_path):
+    values = {
+        'WB_CONTENT_API_URL': 'https://content.example',
+        'WB_MARKETPLACE_API_URL': 'https://marketplace.example',
+        'WB_COMMON_API_URL': 'https://common.example',
+        'WB_API_TOKEN': 'secret-test-marker',
+        'STOCKS_DIR': str(tmp_path),
+        'DATABASE_PATH': str(tmp_path / 'state.sqlite3'),
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    return values
+
+
+def test_settings_and_secret_repr(settings_env, tmp_path):
+    settings = load_settings(tmp_path / 'missing.env')
+    assert settings.token == settings_env['WB_API_TOKEN']
+    assert 'secret-test-marker' not in repr(settings)
+
+
+def test_missing_setting(settings_env, monkeypatch, tmp_path):
+    monkeypatch.delenv('WB_API_TOKEN')
+    with pytest.raises(ConfigurationError, match='WB_API_TOKEN'):
+        load_settings(tmp_path / 'missing.env')
+
+
+def test_invalid_url_does_not_expose_secret(settings_env, monkeypatch, tmp_path):
+    monkeypatch.setenv('WB_CONTENT_API_URL', 'https://secret-test-marker:invalid@example.com')
+    with pytest.raises(ConfigurationError) as error:
+        load_settings(tmp_path / 'missing.env')
+    assert 'secret-test-marker' not in str(error.value)
+
+
+def test_database_initialization_is_idempotent(tmp_path):
+    database = tmp_path / 'db' / 'state.sqlite3'
+    initialize_database(database)
+    initialize_database(database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 1
+
+
+def test_status(settings_env):
+    with TestClient(app) as client:
+        response = client.get('/')
+    assert response.status_code == 200
+    assert 'Статус остатков' in response.text
+
+
+def test_malformed_dotenv_missing_value_is_safe(monkeypatch, tmp_path):
+    for key in ('WB_CONTENT_API_URL', 'WB_MARKETPLACE_API_URL', 'WB_COMMON_API_URL', 'WB_API_TOKEN', 'STOCKS_DIR'):
+        monkeypatch.delenv(key, raising=False)
+    env = tmp_path / '.env'
+    env.write_text('WB_CONTENT_API_URL=https://content.example\nWB_MARKETPLACE_API_URL=https://market.example\nWB_COMMON_API_URL=https://common.example\nWB_API_TOKEN\nSTOCKS_DIR=exchange\n', encoding='utf-8')
+    with pytest.raises(ConfigurationError, match='WB_API_TOKEN'):
+        load_settings(env)
+
+
+def test_lifecycle_logs(settings_env, caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        with TestClient(app):
+            pass
+    for event in ('Запуск сервиса', 'База данных открыта', 'Остановка сервиса'):
+        assert event in caplog.text
+
+
+def test_url_with_whitespace_is_rejected(settings_env, monkeypatch, tmp_path):
+    monkeypatch.setenv('WB_CONTENT_API_URL', 'https://bad host.example')
+    with pytest.raises(ConfigurationError, match='WB_CONTENT_API_URL'):
+        load_settings(tmp_path / 'missing.env')
