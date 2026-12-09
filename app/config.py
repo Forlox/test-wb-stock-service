@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 import os
+import math
 
 from dotenv import dotenv_values
 
@@ -20,6 +21,8 @@ class Settings:
     token: str = field(repr=False)
     stocks_dir: Path
     database_path: Path
+    stock_request_interval: float = 2.0
+    stock_429_fallback: float = 30.0
 
 
 def load_settings(env_file: Path = Path('.env')) -> Settings:
@@ -38,4 +41,13 @@ def load_settings(env_file: Path = Path('.env')) -> Settings:
             valid = False
         if not valid:
             raise ConfigurationError(f'Некорректный адрес в настройке {name}')
-    return Settings(values[names[0]], values[names[1]], values[names[2]], values[names[3]], Path(values['STOCKS_DIR']), Path(values.get('DATABASE_PATH') or 'data/service.sqlite3'))
+    numbers = []
+    for name, default in (('WB_STOCK_REQUEST_INTERVAL_SECONDS', '2'), ('WB_STOCK_429_FALLBACK_SECONDS', '30')):
+        try:
+            number = float(values.get(name, default))
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ConfigurationError(f'Некорректное значение настройки {name}') from None
+        numbers.append(number)
+    return Settings(values[names[0]], values[names[1]], values[names[2]], values[names[3]], Path(values['STOCKS_DIR']), Path(values.get('DATABASE_PATH') or 'data/service.sqlite3'), *numbers)

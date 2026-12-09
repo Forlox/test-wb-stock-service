@@ -28,3 +28,18 @@ def test_rate_limit_penalty_delays_waiters():
         assert time.monotonic() - start >= 0.035
 
     asyncio.run(run())
+
+
+def test_fallback_and_headers_extend_shared_wait():
+    async def run():
+        limiter = StockRateLimiter(0.001, 0.06)
+        await limiter.penalize(429, {'Retry-After': 'invalid'})
+        start = time.monotonic()
+        await asyncio.gather(limiter.acquire(), limiter.acquire())
+        assert time.monotonic() - start >= 0.055
+        await limiter.penalize(429, {'X-Ratelimit-Retry': '0.02', 'Retry-After': '0.04'})
+        start = time.monotonic()
+        await limiter.acquire()
+        assert time.monotonic() - start >= 0.035
+        assert time.monotonic() - start < 0.06
+    asyncio.run(run())

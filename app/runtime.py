@@ -11,6 +11,7 @@ import httpx
 
 from app.delivery import Delivery
 from app.intake import check_file, read_stocks
+from app.rate_limit import StockRateLimiter
 from app.process_lock import ProcessLock
 from app.storage import initialize_database
 from app.wb_client import WBClient
@@ -42,7 +43,8 @@ class Runtime:
         self.last_pass = None
         self.previous = {}
         self.state_lock = threading.Lock()
-        self.delivery = Delivery(settings.database_path, self.client, self.allowed, retry_delay=retry_delay)
+        self.delivery = Delivery(settings.database_path, self.client, self.allowed, retry_delay=retry_delay,
+                                 limiter=StockRateLimiter(settings.stock_request_interval, settings.stock_429_fallback))
 
     def allowed(self):
         with self.state_lock:

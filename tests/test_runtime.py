@@ -39,7 +39,7 @@ class FakeWB:
 
 def settings(path):
     return Settings('https://example.test', 'https://example.test', 'https://example.test',
-                    'synthetic', path, path / 'db.sqlite')
+                    'synthetic', path, path / 'db.sqlite', 0.02, 0.1)
 
 
 def test_once_retries_and_persists_status(tmp_path):

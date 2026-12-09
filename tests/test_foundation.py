@@ -102,3 +102,24 @@ def test_database_migrates_existing_version(tmp_path):
     with sqlite3.connect(database) as connection:
         assert connection.execute('PRAGMA user_version').fetchone()[0] == 4
         assert connection.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('synced_barcodes', 'stock_attempts')").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize('name', ['WB_STOCK_REQUEST_INTERVAL_SECONDS', 'WB_STOCK_429_FALLBACK_SECONDS'])
+@pytest.mark.parametrize('value', ['', '0', '-1', 'nan', 'inf', 'bad'])
+def test_invalid_stock_rate_settings(settings_env, monkeypatch, tmp_path, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigurationError, match=name):
+        load_settings(tmp_path / 'missing.env')
+
+
+def test_stock_rate_settings_are_connected(settings_env, monkeypatch, tmp_path):
+    from app.runtime import Runtime
+    monkeypatch.setenv('WB_STOCK_REQUEST_INTERVAL_SECONDS', '0.13')
+    monkeypatch.setenv('WB_STOCK_429_FALLBACK_SECONDS', '0.42')
+    settings = load_settings(tmp_path / 'missing.env')
+    runtime = Runtime(settings)
+    try:
+        assert runtime.delivery.limiter.interval == 0.13
+        assert runtime.delivery.limiter.fallback == 0.42
+    finally:
+        runtime.client.close()

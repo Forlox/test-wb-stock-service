@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import time
 
 logger = logging.getLogger('uvicorn.error')
@@ -8,10 +9,11 @@ logger = logging.getLogger('uvicorn.error')
 class StockRateLimiter:
     """Shared pacing for WB stock reads and writes."""
 
-    def __init__(self, interval: float = 0.2):
-        if interval <= 0:
+    def __init__(self, interval: float = 0.2, fallback: float = 30):
+        if not math.isfinite(interval) or interval <= 0 or not math.isfinite(fallback) or fallback <= 0:
             raise ValueError('Интервал должен быть положительным')
         self.interval = interval
+        self.fallback = fallback
         self._next = 0.0
         self._lock = asyncio.Lock()
 
@@ -37,7 +39,7 @@ class StockRateLimiter:
                         waits.append(value)
                 except (TypeError, ValueError):
                     pass
-            delay = max(delay, max(waits, default=1.0))
+            delay = max(delay, max(waits, default=self.fallback))
         if delay:
             async with self._lock:
                 self._next = max(self._next, time.monotonic() + delay)
