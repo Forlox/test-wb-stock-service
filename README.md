@@ -36,4 +36,3 @@ docker compose run --rm --no-deps app python -m app
 - [Клиент WB и методы API](docs/wb-api.md)
 - [Пример настроек](.env.example)
 - [Исходное задание](docs/task/ЗАДАНИЕ.md)
-- [Архив архитектурных решений](https://github.com/Forlox/test-wb-stock-service/tree/472f387c94e21b5775b3e44515368077effda4fc/docs/adr)
