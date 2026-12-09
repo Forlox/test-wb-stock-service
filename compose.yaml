@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      STOCKS_DIR: /exchange
+      DATABASE_PATH: /data/service.sqlite3
+    ports:
+      - "8000:8000"
+    volumes:
+      - service-data:/data
+      - ${STOCKS_DIR:?Set STOCKS_DIR in .env}:/exchange:ro
+volumes:
+  service-data:
