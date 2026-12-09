@@ -47,7 +47,7 @@ def test_database_initialization_is_idempotent(tmp_path):
     initialize_database(database)
     initialize_database(database)
     with sqlite3.connect(database) as connection:
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 3
 
 
 def test_status(settings_env):
@@ -93,5 +93,5 @@ def test_database_migrates_existing_version(tmp_path):
         connection.execute('PRAGMA user_version = 1')
     initialize_database(database)
     with sqlite3.connect(database) as connection:
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 3
         assert connection.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('synced_barcodes', 'stock_attempts')").fetchone()[0] == 2

@@ -1,0 +1,205 @@
+import asyncio
+import sqlite3
+import threading
+import time
+
+import httpx
+
+from app.calculation import Calculation
+from app.delivery import Delivery
+from app.rate_limit import StockRateLimiter
+from app.storage import initialize_database
+
+
+def calculation(amounts):
+    return Calculation(amounts, {size: {str(size): amount} for size, amount in amounts.items()}, ())
+
+
+class FakeWB:
+    def __init__(self):
+        self.calls = []
+        self.stocks = {}
+        self.fail = False
+        self.failed = threading.Event()
+
+    def put_stocks(self, amounts, context):
+        self.calls.append((context.run, dict(amounts)))
+        if self.fail:
+            self.fail = False
+            self.failed.set()
+            raise httpx.ReadTimeout('timeout')
+        self.stocks.update(amounts)
+
+    def get_stocks(self, sizes, context):
+        self.calls.append(('read', tuple(sizes)))
+        return {size: self.stocks[size] for size in sizes if size in self.stocks}
+
+
+async def wait_for(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(.005)
+
+
+def test_retry_whole_file_and_count_unique(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        delivery = Delivery(path, client, lambda: True, workers=1, batch_size=1,
+                            limiter=StockRateLimiter(.001), retry_delay=.01)
+        await delivery.submit('one', calculation({1: 0, 2: 8}))
+        original = client.put_stocks
+
+        def fail_second(amounts, context):
+            if amounts == {2: 8} and not client.failed.is_set():
+                client.fail = True
+            original(amounts, context)
+
+        client.put_stocks = fail_second
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(lambda: delivery.status().updated == {1, 2})
+            writes = [amount for kind, amount in client.calls if kind == 'one']
+            assert writes == [{1: 0}, {2: 8}, {1: 0}, {2: 8}]
+            assert any(kind == 'read' for kind, _ in client.calls)
+            assert delivery.status().pending == set()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_new_generation_cancels_old_retry_and_blocks_stale(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        client.fail = True
+        permitted = [True]
+        delivery = Delivery(path, client, lambda: permitted[0], workers=1,
+                            limiter=StockRateLimiter(.001), retry_delay=.2)
+        await delivery.submit('old', calculation({1: 8}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(client.failed.is_set)
+            permitted[0] = False
+            await delivery.submit('new', calculation({1: 0}))
+            await asyncio.sleep(.03)
+            assert [v for k, v in client.calls if k == 'new'] == []
+            permitted[0] = True
+            await wait_for(lambda: delivery.status().updated == {1})
+            assert [v for k, v in client.calls if k == 'old'] == [{1: 8}]
+            assert client.stocks[1] == 0
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_interrupted_batch_is_read_after_restart(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        with sqlite3.connect(path) as connection:
+            connection.execute('INSERT INTO delivery_batches VALUES (?, ?, ?, ?)', ('b', 'old', '{"1": 8}', 'sending'))
+        client = FakeWB()
+        client.stocks[1] = 8
+        delivery = Delivery(path, client, lambda: True, limiter=StockRateLimiter(.001))
+        assert await delivery.reconcile() == (True, False)
+        assert client.calls == [('read', (1,))]
+        with sqlite3.connect(path) as connection:
+            assert connection.execute('SELECT state FROM delivery_batches').fetchone() == ('sending',)
+
+    asyncio.run(run())
+
+
+def test_late_application_is_detected_and_repaired(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        client.fail = True
+        delivery = Delivery(path, client, lambda: True, limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit('one', calculation({1: 0}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(lambda: delivery.status().updated == {1})
+            client.stocks[1] = 8
+            await wait_for(lambda: client.stocks[1] == 0)
+            assert len([1 for kind, _ in client.calls if kind == 'one']) >= 3
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_429_wait(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        starts = []
+        active = [0, 0]
+        lock = threading.Lock()
+        original = client.put_stocks
+
+        def slow(amounts, context):
+            with lock:
+                starts.append(time.monotonic())
+                active[0] += 1
+                active[1] = max(active)
+                first = len(starts) == 1
+            try:
+                if first:
+                    request = httpx.Request('PUT', 'https://example.test')
+                    response = httpx.Response(429, headers={'X-Ratelimit-Retry': '0.05'}, request=request)
+                    raise httpx.HTTPStatusError('429', request=request, response=response)
+                time.sleep(.03)
+                original(amounts, context)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        client.put_stocks = slow
+        delivery = Delivery(path, client, lambda: True, workers=1, batch_size=1,
+                            limiter=StockRateLimiter(.005), retry_delay=.01)
+        await delivery.submit('one', calculation({1: 1, 2: 2, 3: 3}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(lambda: delivery.status().updated == {1, 2, 3})
+            assert starts[1] - starts[0] >= .045
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_requests_can_overlap(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        barrier = threading.Barrier(2, timeout=2)
+        original = client.put_stocks
+
+        def overlapping(amounts, context):
+            barrier.wait()
+            original(amounts, context)
+
+        client.put_stocks = overlapping
+        delivery = Delivery(path, client, lambda: True, workers=2, batch_size=1,
+                            limiter=StockRateLimiter(.001), retry_delay=.01)
+        await delivery.submit('one', calculation({1: 1, 2: 2}))
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(lambda: delivery.status().updated == {1, 2})
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
