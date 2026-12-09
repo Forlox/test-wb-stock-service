@@ -82,7 +82,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/exchange"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$RUNNER_TEMP/wb.key" -out "$RUNNER_TEMP/wb.crt" -subj '/CN=host.docker.internal' -addext 'subjectAltName=DNS:host.docker.internal'
-          python tests/ci_wb_mock.py "$RUNNER_TEMP/wb.crt" "$RUNNER_TEMP/wb.key" "$RUNNER_TEMP/wb-trace.jsonl" &
+          python tests/ci_wb_mock.py "$RUNNER_TEMP/wb.crt" "$RUNNER_TEMP/wb.key" "$RUNNER_TEMP/wb-trace.jsonl" > "$RUNNER_TEMP/wb-mock.log" 2>&1 &
           cat > .env <<EOF
           WB_CONTENT_API_URL=https://host.docker.internal:18443
           WB_MARKETPLACE_API_URL=https://host.docker.internal:18443
@@ -118,7 +118,10 @@ jobs:
       - name: Check one-shot command
         run: |
           docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" stop app
+          before=$(wc -l < "$RUNNER_TEMP/wb-trace.jsonl")
           timeout 45s docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" run --rm --no-deps app python -m app
+          after=$(wc -l < "$RUNNER_TEMP/wb-trace.jsonl")
+          test "$after" -gt "$before"
       - name: Collect logs on failure
         if: failure()
         run: docker compose -f compose.yaml -f "$RUNNER_TEMP/compose-mock.yaml" logs --no-color | sed 's/synthetic-ci-secret-marker/[MASKED]/g'
