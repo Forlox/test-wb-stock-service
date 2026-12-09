@@ -1,9 +1,10 @@
 import asyncio
+import hashlib
 import json
 import logging
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -60,7 +61,25 @@ class Delivery:
 
     async def submit_intake(self, generation, intake, catalog):
         plan = calculate(intake, catalog, self.history.known())
-        await self._submit(generation, plan, (generation, intake, catalog))
+        payload = {'stocks': intake.stocks, 'errors': [asdict(error) for error in intake.errors]}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        with sqlite3.connect(self.path) as connection:
+            existing = connection.execute('SELECT digest FROM delivery_sources WHERE source_id = ?', (generation,)).fetchone()
+            if existing and existing[0] != digest:
+                raise ValueError('Идентификатор выгрузки уже используется')
+            rows = connection.execute('SELECT attempt_id, size_id, amount, contributions FROM stock_attempts WHERE attempt_id = ? OR substr(attempt_id, 1, ?) = ?',
+                                      (generation, len(generation) + 1, generation + ':')).fetchall()
+        revisions = {}
+        for attempt, size, amount, values in rows:
+            revisions.setdefault(attempt, {})[int(size)] = (int(amount), json.loads(values))
+        expected = {size: (amount, plan.contributions[size]) for size, amount in plan.amounts.items()}
+        if self._source and self._source[0] == generation and self.plan == plan:
+            attempt = self.generation
+        else:
+            attempt = next((key for key, value in revisions.items() if value == expected), None)
+            if attempt is None:
+                attempt = f'{generation}:{uuid.uuid4().hex}' if existing else generation
+        await self._submit(attempt, plan, (generation, intake, catalog), source_digest=digest)
 
     async def _refresh_source(self):
         if self._source:
@@ -70,12 +89,17 @@ class Delivery:
             if recalculated != self.plan:
                 await self._submit(f'{generation}:{uuid.uuid4().hex}', recalculated, source, expected_source=source)
 
-    async def _submit(self, generation: str, plan: Calculation, source, *, expected_source=None) -> None:
+    async def _submit(self, generation: str, plan: Calculation, source, *, expected_source=None, source_digest=None) -> None:
         if not generation:
             raise ValueError('Нужен идентификатор выгрузки')
         async with self._state_lock:
             if expected_source is not None and self._source is not expected_source:
                 return
+            if source_digest is not None:
+                with sqlite3.connect(self.path) as connection:
+                    existing = connection.execute('SELECT digest FROM delivery_sources WHERE source_id = ?', (source[0],)).fetchone()
+                    if existing and existing[0] != source_digest:
+                        raise ValueError('Идентификатор выгрузки уже используется')
             if generation == self.generation:
                 if plan != self.plan:
                     raise ValueError('Идентификатор выгрузки уже используется')
@@ -91,6 +115,9 @@ class Delivery:
                         raise ValueError('Идентификатор выгрузки уже используется')
                 else:
                     self.history.save_attempt(generation, plan)
+            if source_digest is not None:
+                with sqlite3.connect(self.path) as connection:
+                    connection.execute('INSERT OR IGNORE INTO delivery_sources VALUES (?, ?)', (source[0], source_digest))
             self.generation, self.plan = generation, plan
             self._source = source
             self.updated = set()
@@ -136,7 +163,17 @@ class Delivery:
         history_changed = False
         for offset in range(0, len(all_sizes), STOCK_BATCH_SIZE):
             sizes = all_sizes[offset:offset + STOCK_BATCH_SIZE]
-            await self.limiter.acquire()
+            permit = asyncio.create_task(self.limiter.acquire())
+            stop = asyncio.create_task(self._stop_monitor.wait())
+            try:
+                done, _ = await asyncio.wait((permit, stop), return_when=asyncio.FIRST_COMPLETED)
+                if stop in done and self._stop_monitor.is_set():
+                    return False, mismatch
+            finally:
+                for task in (permit, stop):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(permit, stop, return_exceptions=True)
             try:
                 actual = await self._call(self.client.get_stocks, sizes, RequestContext(self.generation, 'reconcile'))
             except (httpx.HTTPError, ValueError) as error:
@@ -149,8 +186,11 @@ class Delivery:
                     observed = {size: actual[size] for size in sizes if size in amounts and size in actual}
                     if not set(sizes).intersection(amounts):
                         continue
+                    previous = connection.execute('SELECT observed FROM delivery_batches WHERE batch_id = ?', (batch,)).fetchone()[0]
+                    merged = json.loads(previous) if previous else {}
+                    merged.update({str(size): value for size, value in observed.items()})
                     connection.execute('UPDATE delivery_batches SET checked_at = ?, observed = ? WHERE batch_id = ?',
-                                       (datetime.now(timezone.utc).isoformat(), json.dumps(observed), batch))
+                                       (datetime.now(timezone.utc).isoformat(), json.dumps(merged), batch))
                     for size, value in observed.items():
                         if value != amounts[size] or size in self._sending:
                             continue
@@ -235,7 +275,7 @@ class Delivery:
             pending = self.history.pending(generation)
             confirmed = set(amounts) & pending.keys()
             if confirmed:
-                self.history.confirm(generation, confirmed)
+                self.history.confirm(generation, confirmed, overwrite=generation == self.generation)
             self._finish(batch, 'done')
             async with self._state_lock:
                 if self.generation == generation:

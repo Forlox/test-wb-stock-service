@@ -89,7 +89,7 @@ class StockHistory:
         with sqlite3.connect(self.path) as connection:
             return {int(size): (int(amount), json.loads(values)) for size, amount, values in connection.execute('SELECT size_id, amount, contributions FROM stock_attempts WHERE attempt_id = ? AND confirmed = 0', (attempt_id,))}
 
-    def confirm(self, attempt_id: str, sizes: set[int]) -> None:
+    def confirm(self, attempt_id: str, sizes: set[int], *, overwrite: bool = True) -> None:
         with sqlite3.connect(self.path) as connection:
             for size in sizes:
                 row = connection.execute('SELECT contributions FROM stock_attempts WHERE attempt_id = ? AND size_id = ? AND confirmed = 0', (attempt_id, str(size))).fetchone()
@@ -97,6 +97,9 @@ class StockHistory:
                     raise ValueError('Не найдена неподтверждённая попытка размера')
                 for barcode, amount in json.loads(row[0]).items():
                     if amount is not None:
-                        connection.execute('INSERT INTO synced_barcodes (barcode, size_id) VALUES (?, ?) ON CONFLICT(barcode) DO UPDATE SET size_id = excluded.size_id', (barcode, str(size)))
+                        if overwrite:
+                            connection.execute('INSERT INTO synced_barcodes (barcode, size_id) VALUES (?, ?) ON CONFLICT(barcode) DO UPDATE SET size_id = excluded.size_id', (barcode, str(size)))
+                        else:
+                            connection.execute('INSERT OR IGNORE INTO synced_barcodes (barcode, size_id) VALUES (?, ?)', (barcode, str(size)))
                 connection.execute('UPDATE stock_attempts SET confirmed = 1 WHERE attempt_id = ? AND size_id = ?', (attempt_id, str(size)))
         logger.info('Подтверждена попытка %s: размеров %d', attempt_id, len(sizes))

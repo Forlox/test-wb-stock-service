@@ -297,6 +297,11 @@ def test_timeout_then_missing_barcode_recalculates_zero(tmp_path):
             allow_read.set()
             await wait_for(lambda: client.stocks.get(1) == 0)
             assert delivery.history.known()['a'] == 1
+            latest = intake({'b': 1})
+            await delivery.submit_intake('new', latest, {'a': {1}, 'b': {2}})
+            restarted = Delivery(path, client, lambda: True, limiter=StockRateLimiter(.001))
+            await restarted.submit_intake('new', latest, {'a': {1}, 'b': {2}})
+            assert restarted.plan.amounts == {1: 0, 2: 1}
         finally:
             allow_read.set()
             task.cancel()
@@ -350,8 +355,9 @@ def test_rejected_intake_does_not_replace_source(tmp_path):
         with pytest.raises(ValueError):
             await delivery.submit_intake('bad', invalid, {'a': {1}})
         assert delivery._source is source
+        changed = Intake(FileCheck(None, now, now, None), {'a': 2}, ())
         with pytest.raises(ValueError):
-            await delivery.submit_intake('one', valid, {'a': {2}})
+            await delivery.submit_intake('one', changed, {'a': {1}})
         assert delivery._source is source
 
     asyncio.run(run())
@@ -383,5 +389,62 @@ def test_stop_waits_for_inflight_and_cancels_unsent(tmp_path):
         await asyncio.gather(task, return_exceptions=True)
         assert len(client.calls) == 1
         assert not delivery._active
+
+    asyncio.run(run())
+
+
+def test_stop_interrupts_reconciliation_waiting_for_limit(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        with sqlite3.connect(path) as connection:
+            connection.execute('INSERT INTO delivery_batches (batch_id, generation, amounts, state) VALUES (?, ?, ?, ?)', ('b', 'old', '{"1": 8}', 'sending'))
+        client = FakeWB()
+        limiter = StockRateLimiter(.001)
+        await limiter.penalize(429, {'X-Ratelimit-Retry': '3600'})
+        delivery = Delivery(path, client, lambda: True, limiter=limiter, retry_delay=.02)
+        task = asyncio.create_task(delivery.run())
+        await asyncio.sleep(.03)
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1)
+        assert client.calls == []
+
+    asyncio.run(run())
+
+
+def test_late_old_success_does_not_replace_new_mapping(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        client = FakeWB()
+        entered, release = threading.Event(), threading.Event()
+        original = client.put_stocks
+
+        def delayed(amounts, context):
+            if context.run == 'old':
+                entered.set()
+                release.wait(timeout=3)
+            original(amounts, context)
+
+        client.put_stocks = delayed
+        now = datetime.now(timezone.utc)
+        def intake(stocks):
+            return Intake(FileCheck(None, now, now, None), stocks, ())
+        delivery = Delivery(path, client, lambda: True, workers=2,
+                            limiter=StockRateLimiter(.001), retry_delay=.02)
+        await delivery.submit_intake('old', intake({'a': 8}), {'a': {1}})
+        task = asyncio.create_task(delivery.run())
+        try:
+            await wait_for(entered.is_set)
+            await delivery.submit_intake('new', intake({'a': 5}), {'a': {2}})
+            await wait_for(lambda: delivery.history.known().get('a') == 2)
+            release.set()
+            await wait_for(lambda: client.stocks.get(1) == 8)
+            await wait_for(lambda: not delivery._active)
+            assert delivery.history.known()['a'] == 2
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())

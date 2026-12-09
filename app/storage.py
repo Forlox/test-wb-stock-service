@@ -9,7 +9,7 @@ def initialize_database(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version > 3:
+        if version > 4:
             raise RuntimeError('Неподдерживаемая версия базы данных')
         if version < 2:
             connection.execute('BEGIN IMMEDIATE')
@@ -19,4 +19,7 @@ def initialize_database(path: Path) -> None:
         if version < 3:
             connection.execute('CREATE TABLE IF NOT EXISTS delivery_batches (batch_id TEXT PRIMARY KEY, generation TEXT NOT NULL, amounts TEXT NOT NULL, state TEXT NOT NULL, checked_at TEXT, observed TEXT)')
             connection.execute('PRAGMA user_version = 3')
+        if version < 4:
+            connection.execute('CREATE TABLE IF NOT EXISTS delivery_sources (source_id TEXT PRIMARY KEY, digest TEXT NOT NULL)')
+            connection.execute('PRAGMA user_version = 4')
     logger.info('База данных открыта')
