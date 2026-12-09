@@ -25,6 +25,10 @@ jobs:
           WB_API_TOKEN=synthetic-ci-secret-marker
           STOCKS_DIR=$RUNNER_TEMP/wb-exchange
           EOF
+      - name: Run unit tests
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pytest -q
       - name: Build and start
         run: docker compose up --build -d
       - name: Check status and write SQLite marker
