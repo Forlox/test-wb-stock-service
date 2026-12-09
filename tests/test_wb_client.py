@@ -127,3 +127,9 @@ def test_debug_httpcore_mask_and_filter_cleanup(settings, caplog):
     assert settings.token not in caplog.text
     assert '[MASKED]' in caplog.text
     assert len(core.filters) == before
+
+
+def test_unexpected_success_status_is_not_complete_catalog(settings):
+    with WBClient(settings, httpx.MockTransport(lambda request: httpx.Response(206, json={'cards': [], 'cursor': {'total': 0}}))) as client:
+        with pytest.raises(ProtocolError):
+            client.catalog()

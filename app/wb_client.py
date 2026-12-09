@@ -90,13 +90,15 @@ class WBClient:
     def __exit__(self, *args):
         self.close()
 
-    def _request(self, method: str, url: str, body: dict, context: RequestContext | None):
+    def _request(self, method: str, url: str, body: dict, context: RequestContext | None, expected_status: int = 200):
         try:
             response = self.client.request(method, url, json=body, extensions={'wb_context': context})
         except httpx.RequestError as error:
             raise type(error)(self.transport.mask(str(error)), request=error.request) from None
         if not response.is_success:
             raise httpx.HTTPStatusError(f'WB HTTP {response.status_code}', request=response.request, response=response) from None
+        if response.status_code != expected_status:
+            raise ProtocolError(f'Неожиданный статус WB: {response.status_code}')
         return response
 
     def catalog(self, context: RequestContext | None = None) -> dict[str, set[int]]:
@@ -151,9 +153,7 @@ class WBClient:
         self._validate_ids(list(stocks))
         if any(type(amount) is not int or amount < 0 for amount in stocks.values()):
             raise ValueError('Остатки должны быть неотрицательными целыми числами')
-        response = self._request('PUT', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}', {'stocks': [{'chrtId': key, 'amount': value} for key, value in stocks.items()]}, context)
-        if response.status_code != 204:
-            raise ProtocolError('Некорректный ответ записи остатков WB')
+        self._request('PUT', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}', {'stocks': [{'chrtId': key, 'amount': value} for key, value in stocks.items()]}, context, expected_status=204)
 
     @staticmethod
     def _validate_ids(ids: list[int]) -> None:
