@@ -71,11 +71,18 @@ class WBClient:
         self.content_url = settings.content_url.rstrip('/')
         self.marketplace_url = settings.marketplace_url.rstrip('/')
         self.transport = LoggingTransport(settings.token, transport)
-        logging.getLogger('httpx').addFilter(MaskFilter(self.transport.mask))
+        self.log_filter = MaskFilter(self.transport.mask)
+        self.filtered_loggers = [logging.getLogger(name) for name in ('httpx', 'httpcore.connection', 'httpcore.http11', 'httpcore.http2', 'httpcore.proxy', 'httpcore.socks')]
+        for log in self.filtered_loggers:
+            log.addFilter(self.log_filter)
         self.client = httpx.Client(headers={'Authorization': settings.token}, transport=self.transport, timeout=timeout, follow_redirects=False)
 
     def close(self) -> None:
-        self.client.close()
+        try:
+            self.client.close()
+        finally:
+            for log in self.filtered_loggers:
+                log.removeFilter(self.log_filter)
 
     def __enter__(self):
         return self

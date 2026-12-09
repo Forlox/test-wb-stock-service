@@ -115,3 +115,15 @@ def test_body_decode_error_logs_received_status(settings, caplog):
                 client.get_stocks([1])
     assert 'status=503' in caplog.text
     assert 'body_read_error=DecodingError' in caplog.text
+
+
+def test_debug_httpcore_mask_and_filter_cleanup(settings, caplog):
+    core = logging.getLogger('httpcore.http11')
+    before = len(core.filters)
+    with caplog.at_level(logging.DEBUG):
+        with WBClient(settings, httpx.MockTransport(lambda request: httpx.Response(204))):
+            core.debug('header %r', settings.token)
+            assert len(core.filters) == before + 1
+    assert settings.token not in caplog.text
+    assert '[MASKED]' in caplog.text
+    assert len(core.filters) == before
