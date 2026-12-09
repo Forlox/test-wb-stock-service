@@ -1,11 +1,15 @@
 import json
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
 
 from app.config import Settings
+from app.rate_limit import StockRateLimiter
 from app.wb_client import ProtocolError, RequestContext, WBClient
 
 
@@ -59,6 +63,71 @@ def test_stock_read_write_and_limits(settings):
             client.put_stocks({12: -1})
     assert all(r.url.host == 'market.example' and r.url.path == '/api/v3/stocks/176488' for r in requests)
     assert json.loads(requests[1].content) == {'stocks': [{'chrtId': 12, 'amount': 0}, {'chrtId': 13, 'amount': 5}]}
+
+
+def test_stock_transport_spaces_header_sends_after_connection_delays(settings):
+    put_connecting = Event()
+    post_writing_headers = Event()
+    put_ready = Event()
+    starts = []
+
+    class TracedTransport(httpx.HTTPTransport):
+        def handle_request(self, request):
+            trace = request.extensions['trace']
+            if request.method == 'PUT':
+                put_connecting.set()
+                assert put_ready.wait(2)
+            trace('http11.send_request_headers.started', {})
+            starts.append((request.method, time.monotonic_ns()))
+            if request.method == 'POST':
+                post_writing_headers.set()
+                time.sleep(0.02)
+            trace('http11.send_request_headers.complete', {})
+            if request.method == 'POST':
+                return httpx.Response(200, json={'stocks': []})
+            return httpx.Response(204)
+
+    with WBClient(settings, TracedTransport(), stock_limiter=StockRateLimiter(0.03)) as client:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            write = executor.submit(client.put_stocks, {12: 0})
+            assert put_connecting.wait(2)
+            read = executor.submit(client.get_stocks, [12])
+            assert post_writing_headers.wait(2)
+            put_ready.set()
+            write.result(2)
+            read.result(2)
+    assert [method for method, _ in starts] == ['POST', 'PUT']
+    assert starts[1][1] - starts[0][1] >= 30_000_000
+
+
+def test_stock_transport_applies_429_to_next_write(settings):
+    starts = []
+
+    def respond(request):
+        starts.append(time.monotonic_ns())
+        if request.method == 'POST':
+            return httpx.Response(429, headers={'X-Ratelimit-Retry': '0.04'})
+        return httpx.Response(204)
+
+    with WBClient(settings, httpx.MockTransport(respond), stock_limiter=StockRateLimiter(0.001)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            client.get_stocks([12])
+        client.put_stocks({12: 0})
+    assert starts[1] - starts[0] >= 40_000_000
+
+
+def test_stock_read_accepts_matching_duplicates_and_rejects_conflicts(settings):
+    amounts = iter((0, 7))
+
+    def respond(request):
+        return httpx.Response(200, json={'stocks': [
+            {'chrtId': 12, 'amount': 0}, {'chrtId': 12, 'amount': next(amounts)},
+        ]})
+
+    with WBClient(settings, httpx.MockTransport(respond)) as client:
+        assert client.get_stocks([12]) == {12: 0}
+        with pytest.raises(ProtocolError, match='Противоречивые остатки WB для размера 12'):
+            client.get_stocks([12])
 
 
 def test_logging_masks_token_on_error_and_timeout(settings, caplog):

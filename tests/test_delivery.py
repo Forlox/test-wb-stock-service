@@ -8,10 +8,12 @@ import httpx
 import pytest
 
 from app.calculation import Calculation
+from app.config import Settings
 from app.delivery import Delivery
 from app.intake import FileCheck, Intake
 from app.rate_limit import StockRateLimiter
 from app.storage import initialize_database
+from app.wb_client import WBClient
 
 
 def calculation(amounts):
@@ -70,6 +72,44 @@ def test_retry_whole_file_and_count_unique(tmp_path):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_timeout_reconciliation_with_duplicate_stock_rows(tmp_path):
+    async def run():
+        path = tmp_path / 'state.db'
+        initialize_database(path)
+        settings = Settings('https://content.example', 'https://market.example',
+                            'https://common.example', 'test-token', tmp_path, path)
+        first_write = True
+        read_amount = 7
+
+        def respond(request):
+            nonlocal first_write
+            if request.method == 'PUT':
+                if first_write:
+                    first_write = False
+                    raise httpx.ReadTimeout('timeout', request=request)
+                return httpx.Response(204)
+            return httpx.Response(200, json={'stocks': [
+                {'chrtId': 1, 'amount': 0}, {'chrtId': 1, 'amount': read_amount},
+            ]})
+
+        with WBClient(settings, httpx.MockTransport(respond), stock_limiter=StockRateLimiter(.001)) as client:
+            delivery = Delivery(path, client, lambda: True, retry_delay=.01)
+            await delivery.submit('one', calculation({1: 0}))
+            task = asyncio.create_task(delivery.run())
+            try:
+                await wait_for(lambda: delivery.completed_generation == 'one')
+                assert await delivery.reconcile() == (False, False)
+                assert delivery.last_checked_at is None
+                read_amount = 0
+                assert await delivery.reconcile() == (True, False)
+                assert delivery.last_checked_at is not None
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
 

@@ -12,8 +12,8 @@ from typing import Callable
 import httpx
 
 from app.calculation import Calculation, StockHistory, calculate
-from app.rate_limit import StockRateLimiter
-from app.wb_client import RequestContext, STOCK_BATCH_SIZE
+from app.rate_limit import StockRateLimiter, StockRequestCancelled
+from app.wb_client import RequestContext, STOCK_BATCH_SIZE, WBClient
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -38,7 +38,9 @@ class Delivery:
             raise ValueError('Некорректные параметры отправки')
         self.path, self.client, self.allowed = path, client, allowed
         self.workers, self.batch_size, self.retry_delay = workers, batch_size, retry_delay
-        self.limiter = limiter or StockRateLimiter()
+        transport_limiter = client.stock_limiter if isinstance(client, WBClient) else None
+        self.limiter = transport_limiter or limiter or StockRateLimiter()
+        self.paced_by_transport = transport_limiter is not None
         self.history = StockHistory(path)
         self.generation = None
         self.plan = None
@@ -137,8 +139,11 @@ class Delivery:
         diagnostics = self.plan.diagnostics if self.plan else ()
         skipped = {('size', size) for item in diagnostics for size in item.sizes if size not in amounts}
         skipped.update(('barcode', item.barcode) for item in diagnostics if not item.sizes)
+        waiting = self.waiting
+        if self.paced_by_transport and self.pending and self.limiter.delay() > 0:
+            waiting = 'ожидание лимита WB'
         return DeliveryStatus(self.generation, frozenset(self.updated), frozenset(self.pending),
-                              len(skipped), self.waiting, diagnostics)
+                              len(skipped), waiting, diagnostics)
 
     def _record(self, batch_id, generation, amounts, state):
         with sqlite3.connect(self.path) as connection:
@@ -159,8 +164,21 @@ class Delivery:
         try:
             return await asyncio.to_thread(method, *args)
         except httpx.HTTPStatusError as error:
-            await self.limiter.penalize(error.response.status_code, error.response.headers)
+            if not self.paced_by_transport:
+                await self.limiter.penalize(error.response.status_code, error.response.headers)
             raise
+
+    async def _wait_to_reconcile(self):
+        permit = asyncio.create_task(self.limiter.acquire())
+        stop = asyncio.create_task(self._stop_monitor.wait())
+        try:
+            await asyncio.wait((permit, stop), return_when=asyncio.FIRST_COMPLETED)
+            return not self._stop_monitor.is_set()
+        finally:
+            for task in (permit, stop):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(permit, stop, return_exceptions=True)
 
     async def reconcile(self):
         started = datetime.now(timezone.utc)
@@ -171,19 +189,13 @@ class Delivery:
         history_changed = False
         for offset in range(0, len(all_sizes), STOCK_BATCH_SIZE):
             sizes = all_sizes[offset:offset + STOCK_BATCH_SIZE]
-            permit = asyncio.create_task(self.limiter.acquire())
-            stop = asyncio.create_task(self._stop_monitor.wait())
+            if not self.paced_by_transport and not await self._wait_to_reconcile():
+                return False, mismatch
             try:
-                done, _ = await asyncio.wait((permit, stop), return_when=asyncio.FIRST_COMPLETED)
-                if stop in done and self._stop_monitor.is_set():
-                    return False, mismatch
-            finally:
-                for task in (permit, stop):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(permit, stop, return_exceptions=True)
-            try:
-                actual = await self._call(self.client.get_stocks, sizes, RequestContext(self.generation, 'reconcile'))
+                context = RequestContext(self.generation, 'reconcile', may_start=lambda: not self._stopping)
+                actual = await self._call(self.client.get_stocks, sizes, context)
+            except StockRequestCancelled:
+                return False, mismatch
             except (httpx.HTTPError, ValueError) as error:
                 logger.warning('Сверка отложена: %s', type(error).__name__)
                 successful = False
@@ -266,7 +278,7 @@ class Delivery:
             if not await self._enter(self._workers, generation):
                 return False
             acquired.append(self._workers)
-            if not await self._acquire_for_generation(generation):
+            if not self.paced_by_transport and not await self._acquire_for_generation(generation):
                 return False
             async with self._state_lock:
                 if self._stopping or generation != self.generation or not self.allowed():
@@ -277,15 +289,21 @@ class Delivery:
                 self._sending.update(amounts)
                 sending = True
             try:
+                def may_start():
+                    return not self._stopping and generation == self.generation and self.allowed() and generation == self.generation
+
                 def send_if_allowed():
-                    if generation != self.generation or not self.allowed() or generation != self.generation:
+                    if not may_start():
                         return False
-                    self.client.put_stocks(amounts, RequestContext(generation, batch))
+                    self.client.put_stocks(amounts, RequestContext(generation, batch, may_start=may_start))
                     return True
 
                 if not await self._call(send_if_allowed):
                     self._finish(batch, 'cancelled')
                     return False
+            except StockRequestCancelled:
+                self._finish(batch, 'cancelled')
+                return False
             except (httpx.HTTPError, ValueError) as error:
                 known_failure = isinstance(error, httpx.HTTPStatusError) and 400 <= error.response.status_code < 500
                 self._finish(batch, 'failed' if known_failure else 'uncertain')

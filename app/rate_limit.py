@@ -1,9 +1,14 @@
 import asyncio
 import logging
 import math
+import threading
 import time
 
 logger = logging.getLogger('uvicorn.error')
+
+
+class StockRequestCancelled(Exception):
+    pass
 
 
 class StockRateLimiter:
@@ -15,11 +20,16 @@ class StockRateLimiter:
         self.interval = interval
         self.fallback = fallback
         self._next = 0.0
-        self._lock = asyncio.Lock()
+        self._lock = threading.Lock()
+        self._dispatch = threading.Lock()
+
+    def delay(self) -> float:
+        with self._lock:
+            return self._next - time.monotonic()
 
     async def acquire(self) -> None:
         while True:
-            async with self._lock:
+            with self._lock:
                 now = time.monotonic()
                 delay = self._next - now
                 if delay <= 0:
@@ -28,7 +38,30 @@ class StockRateLimiter:
             logger.info('Ожидание лимита WB: %.3f с', delay)
             await asyncio.sleep(delay)
 
+    def begin_dispatch(self, allowed) -> None:
+        while not self._dispatch.acquire(timeout=0.1):
+            if not allowed():
+                raise StockRequestCancelled()
+        try:
+            while allowed():
+                delay = self.delay()
+                if delay <= 0:
+                    return
+                time.sleep(min(delay, 0.1))
+            raise StockRequestCancelled()
+        except BaseException:
+            self._dispatch.release()
+            raise
+
+    def finish_dispatch(self) -> None:
+        with self._lock:
+            self._next = max(self._next, time.monotonic() + self.interval)
+        self._dispatch.release()
+
     async def penalize(self, status: int, headers) -> None:
+        self.record_response(status, headers)
+
+    def record_response(self, status: int, headers) -> None:
         delay = self.interval * 9 if 400 <= status < 500 else 0
         if status == 429:
             waits = []
@@ -41,5 +74,5 @@ class StockRateLimiter:
                     pass
             delay = max(delay, max(waits, default=self.fallback))
         if delay:
-            async with self._lock:
+            with self._lock:
                 self._next = max(self._next, time.monotonic() + delay)

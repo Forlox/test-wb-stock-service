@@ -31,7 +31,8 @@ class Runtime:
     def __init__(self, settings, *, client=None, interval=60, retry_delay=1):
         self.settings = settings
         self.path = settings.stocks_dir / 'stocks.csv'
-        self.client = client or WBClient(settings)
+        limiter = StockRateLimiter(settings.stock_request_interval, settings.stock_429_fallback)
+        self.client = client or WBClient(settings, stock_limiter=limiter)
         self.lock = ProcessLock(settings.database_path)
         self.interval = interval
         self.retry_delay = retry_delay
@@ -44,7 +45,7 @@ class Runtime:
         self.previous = {}
         self.state_lock = threading.Lock()
         self.delivery = Delivery(settings.database_path, self.client, self.allowed, retry_delay=retry_delay,
-                                 limiter=StockRateLimiter(settings.stock_request_interval, settings.stock_429_fallback))
+                                 limiter=limiter)
 
     def allowed(self):
         with self.state_lock:

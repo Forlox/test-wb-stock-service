@@ -1,11 +1,14 @@
 import json
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
+from typing import Callable
 from urllib.parse import quote, quote_plus
 
 import httpx
 
 from app.config import Settings, WAREHOUSE_ID
+from app.rate_limit import StockRateLimiter
 
 logger = logging.getLogger('uvicorn.error')
 CATALOG_PAGE_SIZE = 100
@@ -17,6 +20,7 @@ class RequestContext:
     run: str | None = None
     batch: str | None = None
     attempt: int | None = None
+    may_start: Callable[[], bool] | None = field(default=None, repr=False)
 
 
 class ProtocolError(ValueError):
@@ -35,8 +39,11 @@ class MaskFilter(logging.Filter):
 
 
 class LoggingTransport(httpx.BaseTransport):
-    def __init__(self, token: str, transport: httpx.BaseTransport | None = None):
+    def __init__(self, token: str, transport: httpx.BaseTransport | None = None,
+                 stock_limiter: StockRateLimiter | None = None):
         self.transport = transport or httpx.HTTPTransport()
+        self.stock_limiter = stock_limiter
+        self.has_socket_trace = transport is None or isinstance(transport, httpx.HTTPTransport)
         self.secrets = sorted({token, quote(token, safe=''), quote_plus(token, safe=''), json.dumps(token, ensure_ascii=True)[1:-1], json.dumps(token, ensure_ascii=False)[1:-1], repr(token.encode('utf-8'))[2:-1]}, key=len, reverse=True)
 
     def mask(self, value: str) -> str:
@@ -49,7 +56,7 @@ class LoggingTransport(httpx.BaseTransport):
         context = request.extensions.get('wb_context')
         logger.info('%s', self.mask(f'WB request context={context!r} method={request.method} url={request.url} headers={list(request.headers.multi_items())!r} body={request.read()!r}'))
         try:
-            response = self.transport.handle_request(request)
+            response = self._send(request, context)
         except httpx.RequestError as error:
             logger.warning('%s', self.mask(f'WB response context={context!r} absent error={type(error).__name__}: {error}'))
             raise
@@ -62,15 +69,55 @@ class LoggingTransport(httpx.BaseTransport):
         logger.info('%s', self.mask(f'WB response context={context!r} status={response.status_code} headers={list(response.headers.multi_items())!r} body={body!r}'))
         return response
 
+    def _send(self, request, context):
+        limiter = self.stock_limiter
+        if limiter is None or not request.extensions.get('wb_stock_request'):
+            return self.transport.handle_request(request)
+
+        allowed = context.may_start if context and context.may_start else lambda: True
+        dispatching = False
+
+        def begin_dispatch():
+            nonlocal dispatching
+            limiter.begin_dispatch(allowed)
+            dispatching = True
+            logger.info('WB stock dispatch method=%s context=%r monotonic_ns=%d',
+                        request.method, context, time.monotonic_ns())
+
+        def finish_dispatch():
+            nonlocal dispatching
+            if dispatching:
+                limiter.finish_dispatch()
+                dispatching = False
+
+        def trace(event, info):
+            if event.endswith('.send_request_headers.started'):
+                begin_dispatch()
+            elif event.endswith(('.send_request_headers.complete', '.send_request_headers.failed')):
+                finish_dispatch()
+
+        if self.has_socket_trace:
+            request.extensions['trace'] = trace
+        else:
+            begin_dispatch()
+        try:
+            response = self.transport.handle_request(request)
+            limiter.record_response(response.status_code, response.headers)
+            return response
+        finally:
+            finish_dispatch()
+
     def close(self) -> None:
         self.transport.close()
 
 
 class WBClient:
-    def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None, timeout: float = 30):
+    def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None, timeout: float = 30,
+                 *, stock_limiter: StockRateLimiter | None = None):
         self.content_url = settings.content_url.rstrip('/')
         self.marketplace_url = settings.marketplace_url.rstrip('/')
-        self.transport = LoggingTransport(settings.token, transport)
+        self.stock_limiter = stock_limiter
+        self.transport = LoggingTransport(settings.token, transport, stock_limiter)
         self.log_filter = MaskFilter(self.transport.mask)
         self.filtered_loggers = [logging.getLogger(name) for name in ('httpx', 'httpcore.connection', 'httpcore.http11', 'httpcore.http2', 'httpcore.proxy', 'httpcore.socks')]
         for log in self.filtered_loggers:
@@ -90,9 +137,12 @@ class WBClient:
     def __exit__(self, *args):
         self.close()
 
-    def _request(self, method: str, url: str, body: dict, context: RequestContext | None, expected_status: int = 200):
+    def _request(self, method: str, url: str, body: dict, context: RequestContext | None, expected_status: int = 200,
+                 *, stock_request: bool = False):
         try:
-            response = self.client.request(method, url, json=body, extensions={'wb_context': context})
+            response = self.client.request(method, url, json=body, extensions={
+                'wb_context': context, 'wb_stock_request': stock_request,
+            })
         except httpx.RequestError as error:
             raise type(error)(self.transport.mask(str(error)), request=error.request) from None
         if not response.is_success:
@@ -134,7 +184,8 @@ class WBClient:
 
     def get_stocks(self, chrt_ids: list[int], context: RequestContext | None = None) -> dict[int, int]:
         self._validate_ids(chrt_ids)
-        response = self._request('POST', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}', {'chrtIds': chrt_ids}, context)
+        response = self._request('POST', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}', {'chrtIds': chrt_ids},
+                                 context, stock_request=True)
         try:
             entries = response.json()['stocks']
             if not isinstance(entries, list):
@@ -142,10 +193,14 @@ class WBClient:
             result = {}
             for entry in entries:
                 chrt_id, amount = entry['chrtId'], entry['amount']
-                if chrt_id not in chrt_ids or chrt_id in result or type(chrt_id) is not int or type(amount) is not int or amount < 0:
+                if type(chrt_id) is not int or chrt_id not in chrt_ids or type(amount) is not int or amount < 0:
                     raise ValueError()
+                if chrt_id in result and result[chrt_id] != amount:
+                    raise ProtocolError(f'Противоречивые остатки WB для размера {chrt_id}')
                 result[chrt_id] = amount
             return result
+        except ProtocolError:
+            raise
         except (KeyError, TypeError, ValueError) as error:
             raise ProtocolError('Некорректный ответ остатков WB') from error
 
@@ -153,7 +208,9 @@ class WBClient:
         self._validate_ids(list(stocks))
         if any(type(amount) is not int or amount < 0 for amount in stocks.values()):
             raise ValueError('Остатки должны быть неотрицательными целыми числами')
-        self._request('PUT', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}', {'stocks': [{'chrtId': key, 'amount': value} for key, value in stocks.items()]}, context, expected_status=204)
+        self._request('PUT', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}',
+                      {'stocks': [{'chrtId': key, 'amount': value} for key, value in stocks.items()]},
+                      context, expected_status=204, stock_request=True)
 
     @staticmethod
     def _validate_ids(ids: list[int]) -> None:
