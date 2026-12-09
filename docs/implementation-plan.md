@@ -2,6 +2,15 @@
 
 Критерии приёмки заданы в [ТЗ](task/ЗАДАНИЕ.md). В репозитории есть [исходная выгрузка](task/stocks.csv) для проверок, [правила проекта](../AGENTS.md) и [пример настроек](../.env.example). Реализация и приёмочные проверки ещё предстоят. Срок сдачи — 11 декабря 2026 года, 18:03 по Москве.
 
+## Архив архитектурных решений
+
+Ссылки ведут на версию ADR, сохранённую в истории Git.
+
+1. [Стек и запуск сервиса](https://github.com/Forlox/test-wb-stock-service/blob/472f387c94e21b5775b3e44515368077effda4fc/docs/adr/0001-service-stack.md)
+2. [Расчёт остатка по баркодам и размерам](https://github.com/Forlox/test-wb-stock-service/blob/472f387c94e21b5775b3e44515368077effda4fc/docs/adr/0002-csv-to-warehouse-stock.md)
+3. [Чтение выгрузки и допуск к записи](https://github.com/Forlox/test-wb-stock-service/blob/472f387c94e21b5775b3e44515368077effda4fc/docs/adr/0003-stock-file-intake.md)
+4. [Отправка остатков, восстановление и наблюдаемость](https://github.com/Forlox/test-wb-stock-service/blob/472f387c94e21b5775b3e44515368077effda4fc/docs/adr/0004-stock-delivery-and-observability.md)
+
 ## Открытые вопросы
 
 - **Скорость полного прохода.** Пользователь отдельно проанализирует выполнение требования «секунда в секунду» для всей выгрузки. Время полного прохода пока не измерено.
