@@ -102,10 +102,10 @@ def read_stocks(path: Path, now: Callable[[], datetime], notify: Callable[[FileC
     errors = []
     for line, row in rows:
         barcode = row[0] if row else ''
-        if len(row) != 2 or not barcode:
+        if len(row) != 2 or not barcode.strip():
             value = RowValue(line, ';'.join(row[1:]))
             errors.append(RowError(barcode, 'invalid_row', (value,)))
-            if barcode:
+            if barcode.strip():
                 grouped[barcode].append((value, None))
             continue
         value = RowValue(line, row[1])
@@ -116,6 +116,9 @@ def read_stocks(path: Path, now: Callable[[], datetime], notify: Callable[[FileC
         if quantity is None:
             errors.append(RowError(barcode, 'invalid_quantity', (value,)))
         grouped[barcode].append((value, quantity))
+    if not grouped:
+        logger.warning('Выгрузка отклонена: empty, возраст %s, ошибок строк %d', check.age, len(errors))
+        return Intake(FileCheck('empty', check.modified_at, check.detected_at, check.age), {}, tuple(errors), len(rows), 0)
     stocks = {}
     for barcode, values in grouped.items():
         quantities = {quantity for _, quantity in values if quantity is not None}

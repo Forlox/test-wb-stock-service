@@ -103,3 +103,16 @@ def test_intake_logs_age_and_error_count(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\nA;1\nA;2\nA;3;garbage\n'))
     assert 'возраст 0:00:00, ошибок строк 3' in caplog.text
+
+
+@pytest.mark.parametrize('row', [';', ';3', '  '])
+def test_rows_without_barcode_rejected(tmp_path, row):
+    result = read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\n' + row + '\n'))
+    assert result.check.reason == 'empty'
+    assert result.errors
+
+
+def test_identified_invalid_row_is_not_empty_file(tmp_path):
+    result = read(prepare(tmp_path / 'stocks.csv', 'баркод;остаток\n001;н/д\n'))
+    assert result.check.reason is None
+    assert result.errors[0].barcode == '001'
