@@ -9,8 +9,11 @@ def initialize_database(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version > 1:
+        if version > 2:
             raise RuntimeError('Неподдерживаемая версия базы данных')
-        if version == 0:
-            connection.execute('PRAGMA user_version = 1')
+        if version < 2:
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute('CREATE TABLE IF NOT EXISTS synced_barcodes (barcode TEXT PRIMARY KEY, size_id TEXT NOT NULL)')
+            connection.execute('CREATE TABLE IF NOT EXISTS stock_attempts (attempt_id TEXT NOT NULL, size_id TEXT NOT NULL, amount TEXT NOT NULL, contributions TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (attempt_id, size_id))')
+            connection.execute('PRAGMA user_version = 2')
     logger.info('База данных открыта')
