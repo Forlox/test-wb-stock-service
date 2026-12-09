@@ -52,11 +52,12 @@ def status():
               ('Последний проход', 'last_pass'), ('Последняя отправка WB', 'last_response'),
               ('Последнее контрольное чтение', 'last_checked'), ('Обновлено', 'updated'),
               ('Пропущено', 'skipped'), ('Ожидает', 'pending'), ('Причина ожидания', 'waiting')]
+    fields.append(('Ошибка отправки', 'delivery_error'))
     rows = ''.join(f'<li>{html.escape(label)}: {html.escape(str(data.get(key) if data.get(key) is not None else "—"))}</li>' for label, key in fields)
     diagnostics = ''.join(f'<li>{html.escape(str(item))}</li>' for item in data.get('diagnostics', []))
     detected = data.get('detected_at')
     end = datetime.now(timezone.utc)
-    if not data.get('pending') and data.get('last_response'):
+    if not data.get('pending') and not data.get('waiting') and data.get('last_response'):
         end = datetime.fromisoformat(data['last_response'])
     delay = max(0, int((end - datetime.fromisoformat(detected)).total_seconds())) if detected else None
     delay_text = str(delay) if delay is not None else '—'

@@ -58,6 +58,8 @@ class Delivery:
         self.last_response_at = None
         self.last_checked_at = None
         self.completed_generation = None
+        self.last_error = None
+        self.last_clean_reconciliation_started = None
 
     async def submit(self, generation: str, plan: Calculation) -> None:
         await self._submit(generation, plan, None)
@@ -122,6 +124,8 @@ class Delivery:
                 with sqlite3.connect(self.path) as connection:
                     connection.execute('INSERT OR IGNORE INTO delivery_sources VALUES (?, ?)', (source[0], source_digest))
             self.generation, self.plan = generation, plan
+            self.completed_generation = None
+            self.last_error = None
             self._source = source
             self.updated = set()
             self.pending = set(plan.amounts)
@@ -159,6 +163,7 @@ class Delivery:
             raise
 
     async def reconcile(self):
+        started = datetime.now(timezone.utc)
         successful = True
         mismatch = False
         uncertain = self._uncertain()
@@ -209,6 +214,8 @@ class Delivery:
             mismatch = any(size in current and size not in self._sending and actual.get(size) != current[size] for size in sizes) or mismatch
         if history_changed:
             await self._refresh_source()
+        if successful and not mismatch:
+            self.last_clean_reconciliation_started = started
         # A read cannot prove that a timed-out request will not apply later.
         return successful, mismatch
 
@@ -270,11 +277,21 @@ class Delivery:
                 self._sending.update(amounts)
                 sending = True
             try:
-                await self._call(self.client.put_stocks, amounts, RequestContext(generation, batch))
+                def send_if_allowed():
+                    if generation != self.generation or not self.allowed():
+                        return False
+                    self.client.put_stocks(amounts, RequestContext(generation, batch))
+                    return True
+
+                if not await self._call(send_if_allowed):
+                    self._finish(batch, 'cancelled')
+                    return False
             except (httpx.HTTPError, ValueError) as error:
                 known_failure = isinstance(error, httpx.HTTPStatusError) and 400 <= error.response.status_code < 500
                 self._finish(batch, 'failed' if known_failure else 'uncertain')
                 logger.warning('Ошибка пакета %s: %s', batch, type(error).__name__)
+                if generation == self.generation:
+                    self.last_error = f'Ошибка WB: {type(error).__name__}; размеры: {sorted(amounts)}'
                 return False
             self.last_response_at = datetime.now(timezone.utc)
             pending = self.history.pending(generation)
@@ -303,6 +320,7 @@ class Delivery:
                     logger.warning('Обнаружено расхождение WB, повтор актуальной выгрузки')
                     if self.plan:
                         self.pending.update(self.plan.amounts)
+                    self.completed_generation = None
                     self._changed.set()
             try:
                 await asyncio.wait_for(self._stop_monitor.wait(), timeout=self.retry_delay)
@@ -365,10 +383,14 @@ class Delivery:
                     break
             self._in_pass = False
             if failed:
+                if generation == self.generation:
+                    self.pending.update(plan.amounts)
+                    self.completed_generation = None
                 self.waiting = 'ожидание повтора'
                 await self._pause()
             else:
                 self.waiting = None
+                self.last_error = None
                 self.completed_generation = generation
                 logger.info('Выгрузка %s отправлена', generation)
                 await self._changed.wait()

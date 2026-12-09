@@ -5,12 +5,14 @@ import httpx
 
 from app.config import Settings
 from app.runtime import Runtime, read_status
+from app.storage import initialize_database
 
 
 class FakeWB:
     def __init__(self):
         self.calls = []
         self.failures = 1
+        self.stocks = {1: 5}
 
     def catalog(self):
         return {'123': {1}}
@@ -21,9 +23,10 @@ class FakeWB:
             self.failures -= 1
             request = httpx.Request('PUT', 'https://example.test')
             raise httpx.HTTPStatusError('failed', request=request, response=httpx.Response(500, request=request))
+        self.stocks.update(stocks)
 
     def get_stocks(self, sizes, context):
-        return {size: 5 for size in sizes}
+        return {size: self.stocks[size] for size in sizes if size in self.stocks}
 
     def close(self):
         pass
@@ -81,3 +84,68 @@ def test_new_file_supersedes_failed_attempt(tmp_path):
 
     asyncio.run(run())
     assert client.calls == [{1: 5}, {1: 0}]
+
+
+def test_missing_during_retry_is_reported_without_next_tick(tmp_path):
+    source = tmp_path / 'stocks.csv'
+    source.write_text('баркод;остаток\n123;5\n', encoding='utf-8')
+    client = FakeWB()
+    runtime = Runtime(settings(tmp_path), client=client, interval=10, retry_delay=0.05)
+
+    async def run():
+        task = asyncio.create_task(runtime.run())
+        while not client.calls:
+            await asyncio.sleep(0.01)
+        source.unlink()
+        for _ in range(100):
+            if read_status(tmp_path / 'db.sqlite').get('waiting') == 'missing':
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError('missing file was not reported during retry')
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert client.calls == [{1: 5}]
+
+
+def test_new_catalog_wait_does_not_show_old_counts(tmp_path):
+    initialize_database(tmp_path / 'db.sqlite')
+    runtime = Runtime(settings(tmp_path), client=FakeWB())
+    runtime.current_id = 'new'
+    runtime.accepted_id = 'old'
+    runtime.input_reason = None
+    runtime.delivery.updated.add(1)
+    runtime.save_status()
+    state = read_status(tmp_path / 'db.sqlite')
+    assert state['updated'] == 0
+    assert state['waiting'] == 'ожидание каталога WB'
+
+
+def test_file_removed_after_batch_record_cancels_before_http(tmp_path):
+    source = tmp_path / 'stocks.csv'
+    source.write_text('баркод;остаток\n123;5\n', encoding='utf-8')
+    client = FakeWB()
+    runtime = Runtime(settings(tmp_path), client=client, interval=10, retry_delay=0.01)
+    record = runtime.delivery._record
+
+    def remove_after_record(*args):
+        record(*args)
+        source.unlink()
+
+    runtime.delivery._record = remove_after_record
+
+    async def run():
+        task = asyncio.create_task(runtime.run())
+        for _ in range(100):
+            if runtime.input_reason == 'missing':
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError('missing file was not detected')
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert client.calls == []

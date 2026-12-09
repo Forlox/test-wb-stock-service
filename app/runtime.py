@@ -46,6 +46,8 @@ class Runtime:
         if self.input_reason or self.intake is None or self.accepted_id != self.current_id:
             return False
         check = check_file(self.path, now)
+        if check.reason:
+            self.input_reason = check.reason
         return check.reason is None and check.modified_at == self.intake.check.modified_at
 
     async def tick(self):
@@ -84,6 +86,7 @@ class Runtime:
     def save_status(self):
         state = self.delivery.status()
         prior = self.previous if state.generation is None else {}
+        submitting = self.current_id is not None and self.accepted_id != self.current_id
         with sqlite3.connect(self.settings.database_path) as connection:
             checked = connection.execute('SELECT max(checked_at) FROM delivery_batches').fetchone()[0]
             value = {'file_time': iso(self.intake.check.modified_at) if self.intake else self.previous.get('file_time'),
@@ -91,11 +94,12 @@ class Runtime:
                      'last_pass': iso(self.last_pass) or self.previous.get('last_pass'),
                      'last_response': iso(self.delivery.last_response_at) or self.previous.get('last_response'),
                      'last_checked': iso(self.delivery.last_checked_at) or checked,
-                     'updated': len(state.updated) if not prior else prior.get('updated', 0),
-                     'pending': len(state.pending) if not prior else prior.get('pending', 0),
-                     'skipped': state.skipped if not prior else prior.get('skipped', 0),
+                     'updated': 0 if submitting else (len(state.updated) if not prior else prior.get('updated', 0)),
+                     'pending': 0 if submitting else (len(state.pending) if not prior else prior.get('pending', 0)),
+                     'skipped': 0 if submitting else (state.skipped if not prior else prior.get('skipped', 0)),
                      'waiting': self.input_reason or ('ожидание каталога WB' if self.accepted_id != self.current_id else state.waiting),
-                     'diagnostics': [asdict(item) for item in state.diagnostics] if not prior else prior.get('diagnostics', [])}
+                     'diagnostics': [] if submitting else ([asdict(item) for item in state.diagnostics] if not prior else prior.get('diagnostics', [])),
+                     'delivery_error': None if submitting else self.delivery.last_error}
             connection.execute('CREATE TABLE IF NOT EXISTS runtime_status (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
             connection.execute('INSERT OR REPLACE INTO runtime_status VALUES (1, ?)', (json.dumps(value, ensure_ascii=False),))
 
@@ -116,7 +120,10 @@ class Runtime:
                     await self.tick()
                     next_tick = loop.time() + self.interval
                 self.save_status()
-                if once and self.accepted_id and self.accepted_id == self.current_id and self.allowed() and self.delivery.completed_generation == self.delivery.generation:
+                checked = self.delivery.last_clean_reconciliation_started
+                response = self.delivery.last_response_at
+                reconciled = not self.delivery._uncertain() or (checked is not None and (response is None or checked >= response))
+                if once and self.accepted_id and self.accepted_id == self.current_id and self.allowed() and self.delivery.completed_generation == self.delivery.generation and not self.delivery.pending and not self.delivery._in_pass and reconciled:
                     return
                 if delivery_task.done():
                     await delivery_task
