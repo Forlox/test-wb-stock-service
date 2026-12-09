@@ -2,7 +2,7 @@
 
 Реализованы основа приложения B1, компонент проверки CSV B2 и отдельный клиент WB B3. Компонент пока не подключён к расписанию и странице статуса; клиент WB пока не подключён к сервису, синхронизация ещё не реализована.
 
-Скопируйте `.env.example` в `.env`, укажите токен и абсолютный путь к рабочей папке обмена в `STOCKS_DIR`. Образец в `docs/task/` не используется как рабочая выгрузка. Затем выполните `docker compose up --build` и откройте http://localhost:8000/. SQLite сохраняется в томе `service-data` при пересоздании контейнера.
+Скопируйте `.env.example` в `.env`, укажите токен, HTTPS-адреса API и абсолютный путь к рабочей папке обмена в `STOCKS_DIR`. Образец в `docs/task/` не используется как рабочая выгрузка. Затем выполните `docker compose up --build` и откройте http://localhost:8000/. SQLite сохраняется в томе `service-data` при пересоздании контейнера.
 
 Локально: `python -m venv .venv`, `.venv\Scripts\python -m pip install -r requirements-dev.txt`, `.venv\Scripts\python -m uvicorn app.main:app` и `.venv\Scripts\python -m pytest`.
 

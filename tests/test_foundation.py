@@ -79,3 +79,9 @@ def test_url_with_whitespace_is_rejected(settings_env, monkeypatch, tmp_path):
     monkeypatch.setenv('WB_CONTENT_API_URL', 'https://bad host.example')
     with pytest.raises(ConfigurationError, match='WB_CONTENT_API_URL'):
         load_settings(tmp_path / 'missing.env')
+
+
+def test_unencrypted_api_url_is_rejected(settings_env, monkeypatch, tmp_path):
+    monkeypatch.setenv('WB_MARKETPLACE_API_URL', 'http://market.example')
+    with pytest.raises(ConfigurationError, match='WB_MARKETPLACE_API_URL'):
+        load_settings(tmp_path / 'missing.env')

@@ -32,7 +32,7 @@ def load_settings(env_file: Path = Path('.env')) -> Settings:
         try:
             url = urlsplit(values[name])
             # Port is optional; parsing it validates malformed port values.
-            valid = url.scheme in ('http', 'https') and bool(url.hostname) and not url.username and not url.password and not url.query and not url.fragment and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in values[name])
+            valid = url.scheme == 'https' and bool(url.hostname) and not url.username and not url.password and not url.query and not url.fragment and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in values[name])
             _ = url.port
         except ValueError:
             valid = False
