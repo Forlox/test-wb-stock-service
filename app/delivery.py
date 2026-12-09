@@ -55,6 +55,9 @@ class Delivery:
         self._source = None
         self._stopping = False
         self._stop_monitor = asyncio.Event()
+        self.last_response_at = None
+        self.last_checked_at = None
+        self.completed_generation = None
 
     async def submit(self, generation: str, plan: Calculation) -> None:
         await self._submit(generation, plan, None)
@@ -181,6 +184,7 @@ class Delivery:
                 successful = False
                 continue
             logger.info('Сверка: получено %d из %d размеров', len(actual), len(sizes))
+            self.last_checked_at = datetime.now(timezone.utc)
             with sqlite3.connect(self.path) as connection:
                 for batch, generation, amounts in uncertain:
                     observed = {size: actual[size] for size in sizes if size in amounts and size in actual}
@@ -272,6 +276,7 @@ class Delivery:
                 self._finish(batch, 'failed' if known_failure else 'uncertain')
                 logger.warning('Ошибка пакета %s: %s', batch, type(error).__name__)
                 return False
+            self.last_response_at = datetime.now(timezone.utc)
             pending = self.history.pending(generation)
             confirmed = set(amounts) & pending.keys()
             if confirmed:
@@ -364,6 +369,7 @@ class Delivery:
                 await self._pause()
             else:
                 self.waiting = None
+                self.completed_generation = generation
                 logger.info('Выгрузка %s отправлена', generation)
                 await self._changed.wait()
 

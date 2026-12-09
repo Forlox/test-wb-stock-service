@@ -1,0 +1,142 @@
+import asyncio
+import hashlib
+import json
+import logging
+import sqlite3
+from dataclasses import asdict
+from datetime import datetime, timezone
+
+import httpx
+
+from app.delivery import Delivery
+from app.intake import check_file, read_stocks
+from app.process_lock import ProcessLock
+from app.storage import initialize_database
+from app.wb_client import WBClient
+
+logger = logging.getLogger('uvicorn.error')
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso(value):
+    return value.isoformat() if value else None
+
+
+class Runtime:
+    def __init__(self, settings, *, client=None, interval=60, retry_delay=1):
+        self.settings = settings
+        self.path = settings.stocks_dir / 'stocks.csv'
+        self.client = client or WBClient(settings)
+        self.lock = ProcessLock(settings.database_path)
+        self.interval = interval
+        self.retry_delay = retry_delay
+        self.intake = None
+        self.current_id = None
+        self.accepted_id = None
+        self.input_reason = 'ожидание выгрузки'
+        self.catalog_task = None
+        self.last_pass = None
+        self.previous = {}
+        self.delivery = Delivery(settings.database_path, self.client, self.allowed, retry_delay=retry_delay)
+
+    def allowed(self):
+        if self.input_reason or self.intake is None or self.accepted_id != self.current_id:
+            return False
+        check = check_file(self.path, now)
+        return check.reason is None and check.modified_at == self.intake.check.modified_at
+
+    async def tick(self):
+        result = await asyncio.to_thread(read_stocks, self.path, now)
+        self.last_pass = now()
+        if result.check.reason:
+            self.input_reason = result.check.reason
+            self.save_status()
+            return
+        payload = {'modified': iso(result.check.modified_at), 'stocks': result.stocks,
+                   'errors': [asdict(error) for error in result.errors]}
+        generation = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if generation != self.current_id or self.input_reason:
+            self.current_id = generation
+            self.intake = result
+            self.input_reason = None
+            if self.catalog_task:
+                self.catalog_task.cancel()
+            self.catalog_task = asyncio.create_task(self.submit(result, generation))
+        self.save_status()
+
+    async def submit(self, intake, generation):
+        while generation == self.current_id and not self.input_reason:
+            try:
+                catalog = await asyncio.to_thread(self.client.catalog)
+            except (httpx.HTTPError, ValueError) as error:
+                logger.warning('Каталог WB недоступен: %s', type(error).__name__)
+                await asyncio.sleep(self.retry_delay)
+                continue
+            if generation != self.current_id or self.input_reason:
+                return
+            await self.delivery.submit_intake(generation, intake, catalog)
+            self.accepted_id = generation
+            return
+
+    def save_status(self):
+        state = self.delivery.status()
+        prior = self.previous if state.generation is None else {}
+        with sqlite3.connect(self.settings.database_path) as connection:
+            checked = connection.execute('SELECT max(checked_at) FROM delivery_batches').fetchone()[0]
+            value = {'file_time': iso(self.intake.check.modified_at) if self.intake else self.previous.get('file_time'),
+                     'detected_at': iso(self.intake.check.detected_at) if self.intake else self.previous.get('detected_at'),
+                     'last_pass': iso(self.last_pass) or self.previous.get('last_pass'),
+                     'last_response': iso(self.delivery.last_response_at) or self.previous.get('last_response'),
+                     'last_checked': iso(self.delivery.last_checked_at) or checked,
+                     'updated': len(state.updated) if not prior else prior.get('updated', 0),
+                     'pending': len(state.pending) if not prior else prior.get('pending', 0),
+                     'skipped': state.skipped if not prior else prior.get('skipped', 0),
+                     'waiting': self.input_reason or ('ожидание каталога WB' if self.accepted_id != self.current_id else state.waiting),
+                     'diagnostics': [asdict(item) for item in state.diagnostics] if not prior else prior.get('diagnostics', [])}
+            connection.execute('CREATE TABLE IF NOT EXISTS runtime_status (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+            connection.execute('INSERT OR REPLACE INTO runtime_status VALUES (1, ?)', (json.dumps(value, ensure_ascii=False),))
+
+    async def run(self, *, once=False):
+        initialize_database(self.settings.database_path)
+        try:
+            self.lock.acquire()
+        except Exception:
+            self.client.close()
+            raise
+        self.previous = read_status(self.settings.database_path)
+        delivery_task = asyncio.create_task(self.delivery.run())
+        next_tick = 0.0
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                if loop.time() >= next_tick:
+                    await self.tick()
+                    next_tick = loop.time() + self.interval
+                self.save_status()
+                if once and self.accepted_id and self.accepted_id == self.current_id and self.allowed() and self.delivery.completed_generation == self.delivery.generation:
+                    return
+                if delivery_task.done():
+                    await delivery_task
+                    raise RuntimeError('Координатор отправки остановился')
+                await asyncio.sleep(min(0.25, max(0.01, next_tick - loop.time())))
+        finally:
+            if self.catalog_task:
+                self.catalog_task.cancel()
+                await asyncio.gather(self.catalog_task, return_exceptions=True)
+            delivery_task.cancel()
+            await asyncio.gather(delivery_task, return_exceptions=True)
+            self.save_status()
+            self.client.close()
+            self.lock.release()
+
+
+def read_status(path):
+    with sqlite3.connect(path) as connection:
+        try:
+            row = connection.execute('SELECT payload FROM runtime_status WHERE id = 1').fetchone()
+        except sqlite3.OperationalError:
+            return {}
+    return json.loads(row[0]) if row else {}
