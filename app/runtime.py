@@ -135,9 +135,13 @@ class Runtime:
                 await asyncio.gather(self.catalog_task, return_exceptions=True)
             delivery_task.cancel()
             await asyncio.gather(delivery_task, return_exceptions=True)
-            self.save_status()
-            self.client.close()
-            self.lock.release()
+            try:
+                self.save_status()
+            finally:
+                try:
+                    self.client.close()
+                finally:
+                    self.lock.release()
 
 
 def read_status(path):

@@ -26,6 +26,7 @@ async def lifespan(app: FastAPI):
     runtime = Runtime(settings)
     app.state.settings = settings
     task = asyncio.create_task(runtime.run())
+    app.state.runtime_task = task
     await asyncio.sleep(0)
     if task.done():
         await task
@@ -42,6 +43,8 @@ app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None
 
 @app.get('/', response_class=HTMLResponse)
 def status():
+    if app.state.runtime_task.done():
+        return HTMLResponse('<html lang="ru"><body>Синхронизация остановлена из-за ошибки.</body></html>', status_code=503)
     data = read_status(app.state.settings.database_path)
     reasons = {'missing': 'Файл отсутствует; обновление приостановлено',
                'stale': 'Файл старше часа; обновление приостановлено',

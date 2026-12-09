@@ -57,6 +57,13 @@ def test_status(settings_env):
     assert 'Статус остатков' in response.text
 
 
+def test_status_reports_stopped_runtime(settings_env):
+    with TestClient(app) as client:
+        client.portal.call(app.state.runtime_task.cancel)
+        response = client.get('/')
+    assert response.status_code == 503
+
+
 def test_malformed_dotenv_missing_value_is_safe(monkeypatch, tmp_path):
     for key in ('WB_CONTENT_API_URL', 'WB_MARKETPLACE_API_URL', 'WB_COMMON_API_URL', 'WB_API_TOKEN', 'STOCKS_DIR'):
         monkeypatch.delenv(key, raising=False)
