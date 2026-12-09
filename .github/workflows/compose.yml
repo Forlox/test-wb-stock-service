@@ -38,7 +38,7 @@ jobs:
             if [ "$attempt" -eq 30 ]; then exit 1; fi
             sleep 1
           done
-          docker compose exec -T app python -c "import sqlite3; c=sqlite3.connect('file:/data/service.sqlite3?mode=rw', uri=True); assert c.execute('PRAGMA user_version').fetchone() == (1,); c.execute('CREATE TABLE ci_marker (value TEXT)'); c.execute('INSERT INTO ci_marker VALUES (?)', ('persisted',)); c.commit()"
+          docker compose exec -T app python -c "import sqlite3; c=sqlite3.connect('file:/data/service.sqlite3?mode=rw', uri=True); assert c.execute('PRAGMA user_version').fetchone() == (2,); c.execute('CREATE TABLE ci_marker (value TEXT)'); c.execute('INSERT INTO ci_marker VALUES (?)', ('persisted',)); c.commit()"
       - name: Recreate and verify persistent state
         run: |
           docker compose up -d --force-recreate

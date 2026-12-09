@@ -47,7 +47,7 @@ def test_database_initialization_is_idempotent(tmp_path):
     initialize_database(database)
     initialize_database(database)
     with sqlite3.connect(database) as connection:
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == 1
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 2
 
 
 def test_status(settings_env):
@@ -85,3 +85,13 @@ def test_unencrypted_api_url_is_rejected(settings_env, monkeypatch, tmp_path):
     monkeypatch.setenv('WB_MARKETPLACE_API_URL', 'http://market.example')
     with pytest.raises(ConfigurationError, match='WB_MARKETPLACE_API_URL'):
         load_settings(tmp_path / 'missing.env')
+
+
+def test_database_migrates_existing_version(tmp_path):
+    database = tmp_path / 'state.sqlite3'
+    with sqlite3.connect(database) as connection:
+        connection.execute('PRAGMA user_version = 1')
+    initialize_database(database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('synced_barcodes', 'stock_attempts')").fetchone()[0] == 2
