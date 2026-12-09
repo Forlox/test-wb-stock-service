@@ -334,13 +334,18 @@ class Delivery:
         self._stopping = False
         self._stop_monitor.clear()
         monitor = asyncio.create_task(self._monitor())
+        runner = asyncio.create_task(self._run())
         try:
-            await self._run()
+            done, _ = await asyncio.wait((monitor, runner), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                await task
+            raise RuntimeError('Координатор отправки неожиданно остановился')
         finally:
             self._stopping = True
             self._changed.set()
             self._stop_monitor.set()
-            await asyncio.gather(monitor, return_exceptions=True)
+            runner.cancel()
+            await asyncio.gather(runner, monitor, return_exceptions=True)
             if self._active:
                 await asyncio.gather(*self._active, return_exceptions=True)
 

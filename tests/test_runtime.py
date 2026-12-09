@@ -1,5 +1,6 @@
 import asyncio
 import threading
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -197,6 +198,21 @@ def test_unexpected_catalog_processing_error_stops_runtime(tmp_path):
 
     async def run():
         with pytest.raises(RuntimeError, match='каталога'):
+            await asyncio.wait_for(runtime.run(), timeout=3)
+
+    asyncio.run(run())
+
+
+def test_reconciliation_monitor_failure_stops_runtime(tmp_path):
+    runtime = Runtime(settings(tmp_path), client=FakeWB(), interval=0.05)
+
+    def broken_queue():
+        raise sqlite3.OperationalError('synthetic failure')
+
+    runtime.delivery._uncertain = broken_queue
+
+    async def run():
+        with pytest.raises(sqlite3.OperationalError, match='synthetic failure'):
             await asyncio.wait_for(runtime.run(), timeout=3)
 
     asyncio.run(run())
