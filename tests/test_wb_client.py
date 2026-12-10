@@ -2,6 +2,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -63,6 +64,39 @@ def test_stock_read_write_and_limits(settings):
             client.put_stocks({12: -1})
     assert all(r.url.host == 'market.example' and r.url.path == '/api/v3/stocks/176488' for r in requests)
     assert json.loads(requests[1].content) == {'stocks': [{'chrtId': 12, 'amount': 0}, {'chrtId': 13, 'amount': 5}]}
+
+
+def test_round2_routes_are_enabled_explicitly_and_fbs_logs_exclude_codes(settings, caplog):
+    requests = []
+    code = '010000000000000121mock-serial\x1d93abcd'
+
+    def respond(request):
+        requests.append(request)
+        if request.method == 'GET':
+            return httpx.Response(200, json={'orders': [{'private': code}]})
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(respond)
+    with WBClient(settings, transport) as client:
+        with pytest.raises(ValueError):
+            client.put_stocks({12: 5}, warehouse_id=454567)
+        with pytest.raises(ValueError):
+            client.fbs_request('GET', '/api/v3/orders/new')
+
+    with caplog.at_level(logging.INFO):
+        limiter = StockRateLimiter(0.01)
+        with WBClient(replace(settings, round2_enabled=True), transport, stock_limiter=limiter) as client:
+            with pytest.raises(ValueError):
+                client.put_stocks({12: 5}, warehouse_id=999)
+            client.put_stocks({12: 5}, warehouse_id=454567)
+            client.fbs_request('GET', '/api/v3/orders/new')
+            client.fbs_request('PUT', '/api/v3/orders/42/meta/sgtin', {'sgtins': [code]}, status=204)
+    assert [r.url.path for r in requests] == [
+        '/api/v3/stocks/454567', '/api/v3/orders/new', '/api/v3/orders/42/meta/sgtin',
+    ]
+    assert all(r.extensions['wb_stock_request'] for r in requests)
+    assert json.loads(requests[2].content) == {'sgtins': [code]}
+    assert 'mock-serial' not in caplog.text
 
 
 def test_stock_transport_spaces_header_sends_after_connection_delays(settings):

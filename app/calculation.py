@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.intake import Intake, RowError
+from app.storage import MAIN_STOCK_TABLES, StockTables
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -65,12 +66,13 @@ def calculate(intake: Intake, catalog: dict[str, set[int]], history: dict[str, i
 
 
 class StockHistory:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, tables: StockTables = MAIN_STOCK_TABLES):
         self.path = path
+        self.tables = tables
 
     def known(self) -> dict[str, int]:
         with sqlite3.connect(self.path) as connection:
-            return {barcode: int(size) for barcode, size in connection.execute('SELECT barcode, size_id FROM synced_barcodes')}
+            return {barcode: int(size) for barcode, size in connection.execute(f'SELECT barcode, size_id FROM {self.tables.barcodes}')}
 
     def save_attempt(self, attempt_id: str, plan: Calculation) -> None:
         if not attempt_id or not plan.amounts:
@@ -82,24 +84,24 @@ class StockHistory:
                 values = plan.contributions[size]
                 if not values or sum(value for value in values.values() if value is not None) != amount:
                     raise ValueError('Некорректный состав попытки')
-                connection.execute('INSERT INTO stock_attempts (attempt_id, size_id, amount, contributions) VALUES (?, ?, ?, ?)', (attempt_id, str(size), str(amount), json.dumps(values, ensure_ascii=False)))
+                connection.execute(f'INSERT INTO {self.tables.attempts} (attempt_id, size_id, amount, contributions) VALUES (?, ?, ?, ?)', (attempt_id, str(size), str(amount), json.dumps(values, ensure_ascii=False)))
         logger.info('Сохранена попытка %s: размеров %d', attempt_id, len(plan.amounts))
 
     def pending(self, attempt_id: str) -> dict[int, tuple[int, dict[str, int | None]]]:
         with sqlite3.connect(self.path) as connection:
-            return {int(size): (int(amount), json.loads(values)) for size, amount, values in connection.execute('SELECT size_id, amount, contributions FROM stock_attempts WHERE attempt_id = ? AND confirmed = 0', (attempt_id,))}
+            return {int(size): (int(amount), json.loads(values)) for size, amount, values in connection.execute(f'SELECT size_id, amount, contributions FROM {self.tables.attempts} WHERE attempt_id = ? AND confirmed = 0', (attempt_id,))}
 
     def confirm(self, attempt_id: str, sizes: set[int], *, overwrite: bool = True) -> None:
         with sqlite3.connect(self.path) as connection:
             for size in sizes:
-                row = connection.execute('SELECT contributions FROM stock_attempts WHERE attempt_id = ? AND size_id = ? AND confirmed = 0', (attempt_id, str(size))).fetchone()
+                row = connection.execute(f'SELECT contributions FROM {self.tables.attempts} WHERE attempt_id = ? AND size_id = ? AND confirmed = 0', (attempt_id, str(size))).fetchone()
                 if row is None:
                     raise ValueError('Не найдена неподтверждённая попытка размера')
                 for barcode, amount in json.loads(row[0]).items():
                     if amount is not None:
                         if overwrite:
-                            connection.execute('INSERT INTO synced_barcodes (barcode, size_id) VALUES (?, ?) ON CONFLICT(barcode) DO UPDATE SET size_id = excluded.size_id', (barcode, str(size)))
+                            connection.execute(f'INSERT INTO {self.tables.barcodes} (barcode, size_id) VALUES (?, ?) ON CONFLICT(barcode) DO UPDATE SET size_id = excluded.size_id', (barcode, str(size)))
                         else:
-                            connection.execute('INSERT OR IGNORE INTO synced_barcodes (barcode, size_id) VALUES (?, ?)', (barcode, str(size)))
-                connection.execute('UPDATE stock_attempts SET confirmed = 1 WHERE attempt_id = ? AND size_id = ?', (attempt_id, str(size)))
+                            connection.execute(f'INSERT OR IGNORE INTO {self.tables.barcodes} (barcode, size_id) VALUES (?, ?)', (barcode, str(size)))
+                connection.execute(f'UPDATE {self.tables.attempts} SET confirmed = 1 WHERE attempt_id = ? AND size_id = ?', (attempt_id, str(size)))
         logger.info('Подтверждена попытка %s: размеров %d', attempt_id, len(sizes))

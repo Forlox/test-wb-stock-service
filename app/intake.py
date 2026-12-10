@@ -1,12 +1,16 @@
 import csv
+import hashlib
+import io
 import logging
 import re
 import stat
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+
+from app.config import ROUND2_WAREHOUSES
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -39,6 +43,7 @@ class Intake:
     errors: tuple[RowError, ...]
     row_count: int = 0
     unique_count: int = 0
+    by_warehouse: dict[str, 'Intake'] = field(default_factory=dict)
 
 
 def notify_unavailable(check: FileCheck) -> None:
@@ -46,7 +51,7 @@ def notify_unavailable(check: FileCheck) -> None:
     pass
 
 
-def check_file(path: Path, now: Callable[[], datetime], notify: Callable[[FileCheck], None] = notify_unavailable) -> FileCheck:
+def check_file(path: Path, now: Callable[[], datetime], notify: Callable[[FileCheck], None] = notify_unavailable, *, allow_stale=False) -> FileCheck:
     detected = now()
     try:
         file_stat = path.stat()
@@ -65,19 +70,46 @@ def check_file(path: Path, now: Callable[[], datetime], notify: Callable[[FileCh
         result = FileCheck('read_error', modified, detected, age)
         logger.warning('Выгрузка отклонена: %s, возраст %s', result.reason, age)
         return result
-    result = FileCheck('stale' if age > timedelta(hours=1) else None, modified, detected, age)
+    result = FileCheck('stale' if not allow_stale and age > timedelta(hours=1) else None, modified, detected, age)
     if result.reason:
         notify(result)
         logger.warning('Выгрузка отклонена: %s, возраст %s', result.reason, age)
     return result
 
 
-def read_stocks(path: Path, now: Callable[[], datetime], notify: Callable[[FileCheck], None] = notify_unavailable) -> Intake:
-    check = check_file(path, now, notify)
+def read_approved_snapshot(
+    path: Path, now: Callable[[], datetime], digest: str, notify: Callable[[FileCheck], None] = notify_unavailable,
+) -> tuple[FileCheck, bytes | None]:
+    check = check_file(path, now, notify, allow_stale=True)
+    if check.reason:
+        return check, None
+    try:
+        source = path.read_bytes()
+    except FileNotFoundError:
+        missing = FileCheck('missing', None, check.detected_at, None)
+        notify(missing)
+        logger.warning('Выгрузка отклонена: %s', missing.reason)
+        return missing, None
+    except OSError:
+        return rejected(check, 'read_error').check, None
+    if hashlib.sha256(source).hexdigest() != digest:
+        logger.warning('Выгрузка отклонена: SHA-256 не совпадает с заданной контрольной суммой')
+        return replace(check, reason='snapshot_mismatch'), None
+    return check, source
+
+
+def read_stocks(path: Path, now: Callable[[], datetime], notify: Callable[[FileCheck], None] = notify_unavailable, *, round2_sha256=None) -> Intake:
+    if round2_sha256 is not None:
+        check, source = read_approved_snapshot(path, now, round2_sha256, notify)
+    else:
+        check, source = check_file(path, now, notify), None
     if check.reason:
         return Intake(check, {}, ())
     try:
-        with path.open(encoding='utf-8', newline='') as stream:
+        approved = source is not None
+        stream = (io.StringIO(source.decode('utf-8-sig'), newline='') if approved else
+                  path.open(encoding='utf-8-sig', newline=''))
+        with stream:
             reader = csv.reader(stream, delimiter=';', strict=True)
             try:
                 header = next(reader, None)
@@ -85,7 +117,8 @@ def read_stocks(path: Path, now: Callable[[], datetime], notify: Callable[[FileC
                 return rejected(check, 'invalid_header')
             if header is None:
                 return rejected(check, 'empty')
-            if header != ['баркод', 'остаток']:
+            expected = ['баркод', 'склад', 'остаток'] if approved else ['баркод', 'остаток']
+            if header != expected:
                 return rejected(check, 'invalid_header')
             rows = [(reader.line_num, row) for row in reader if row]
     except FileNotFoundError:
@@ -97,7 +130,21 @@ def read_stocks(path: Path, now: Callable[[], datetime], notify: Callable[[FileC
         return rejected(check, 'read_error')
     if not rows:
         return rejected(check, 'empty')
+    if not approved:
+        return parse_rows(check, rows)
 
+    warehouse_rows = {name: [] for name in ROUND2_WAREHOUSES}
+    for line, row in rows:
+        if len(row) < 2 or row[1] not in warehouse_rows:
+            return rejected(check, 'invalid_warehouse')
+        warehouse_rows[row[1]].append((line, [row[0], *row[2:]]))
+    parsed = {name: parse_rows(check, part) for name, part in warehouse_rows.items()}
+    if any(intake.check.reason for intake in parsed.values()):
+        return rejected(check, 'missing_warehouse')
+    return Intake(check, {}, (), len(rows), sum(i.unique_count for i in parsed.values()), parsed)
+
+
+def parse_rows(check: FileCheck, rows: list[tuple[int, list[str]]]) -> Intake:
     grouped: dict[str, list[tuple[RowValue, int | None]]] = defaultdict(list)
     errors = []
     for line, row in rows:

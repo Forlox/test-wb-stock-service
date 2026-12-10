@@ -12,7 +12,9 @@ from typing import Callable
 import httpx
 
 from app.calculation import Calculation, StockHistory, calculate
+from app.config import MYTISHCHI_WAREHOUSE_ID
 from app.rate_limit import StockRateLimiter, StockRequestCancelled
+from app.storage import MAIN_STOCK_TABLES, MYTISHCHI_STOCK_TABLES
 from app.wb_client import RequestContext, STOCK_BATCH_SIZE, WBClient
 
 logger = logging.getLogger('uvicorn.error')
@@ -33,15 +35,17 @@ class Delivery:
 
     def __init__(self, path: Path, client, allowed: Callable[[], bool], *, workers: int = 20,
                  batch_size: int = STOCK_BATCH_SIZE, limiter: StockRateLimiter | None = None,
-                 retry_delay: float = 1):
+                 retry_delay: float = 1, warehouse_id=None):
         if workers < 1 or not 1 <= batch_size <= STOCK_BATCH_SIZE or retry_delay <= 0:
             raise ValueError('Некорректные параметры отправки')
         self.path, self.client, self.allowed = path, client, allowed
+        self.stock_route = {'warehouse_id': warehouse_id} if warehouse_id is not None else {}
+        self.tables = MYTISHCHI_STOCK_TABLES if warehouse_id == MYTISHCHI_WAREHOUSE_ID else MAIN_STOCK_TABLES
         self.workers, self.batch_size, self.retry_delay = workers, batch_size, retry_delay
         transport_limiter = client.stock_limiter if isinstance(client, WBClient) else None
         self.limiter = transport_limiter or limiter or StockRateLimiter()
         self.paced_by_transport = transport_limiter is not None
-        self.history = StockHistory(path)
+        self.history = StockHistory(path, self.tables)
         self.generation = None
         self.plan = None
         self.updated = set()
@@ -71,10 +75,10 @@ class Delivery:
         payload = {'stocks': intake.stocks, 'errors': [asdict(error) for error in intake.errors]}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         with sqlite3.connect(self.path) as connection:
-            existing = connection.execute('SELECT digest FROM delivery_sources WHERE source_id = ?', (generation,)).fetchone()
+            existing = connection.execute(f'SELECT digest FROM {self.tables.sources} WHERE source_id = ?', (generation,)).fetchone()
             if existing and existing[0] != digest:
                 raise ValueError('Идентификатор выгрузки уже используется')
-            rows = connection.execute('SELECT attempt_id, size_id, amount, contributions FROM stock_attempts WHERE attempt_id = ? OR substr(attempt_id, 1, ?) = ?',
+            rows = connection.execute(f'SELECT attempt_id, size_id, amount, contributions FROM {self.tables.attempts} WHERE attempt_id = ? OR substr(attempt_id, 1, ?) = ?',
                                       (generation, len(generation) + 1, generation + ':')).fetchall()
         revisions = {}
         for attempt, size, amount, values in rows:
@@ -104,7 +108,7 @@ class Delivery:
                 return
             if source_digest is not None:
                 with sqlite3.connect(self.path) as connection:
-                    existing = connection.execute('SELECT digest FROM delivery_sources WHERE source_id = ?', (source[0],)).fetchone()
+                    existing = connection.execute(f'SELECT digest FROM {self.tables.sources} WHERE source_id = ?', (source[0],)).fetchone()
                     if existing and existing[0] != source_digest:
                         raise ValueError('Идентификатор выгрузки уже используется')
             if generation == self.generation:
@@ -114,7 +118,7 @@ class Delivery:
                 return
             if plan.amounts:
                 with sqlite3.connect(self.path) as connection:
-                    rows = connection.execute('SELECT size_id, amount, contributions FROM stock_attempts WHERE attempt_id = ?', (generation,)).fetchall()
+                    rows = connection.execute(f'SELECT size_id, amount, contributions FROM {self.tables.attempts} WHERE attempt_id = ?', (generation,)).fetchall()
                 if rows:
                     existing = {int(size): (int(amount), json.loads(values)) for size, amount, values in rows}
                     expected = {size: (amount, plan.contributions[size]) for size, amount in plan.amounts.items()}
@@ -124,7 +128,7 @@ class Delivery:
                     self.history.save_attempt(generation, plan)
             if source_digest is not None:
                 with sqlite3.connect(self.path) as connection:
-                    connection.execute('INSERT OR IGNORE INTO delivery_sources VALUES (?, ?)', (source[0], source_digest))
+                    connection.execute(f'INSERT OR IGNORE INTO {self.tables.sources} VALUES (?, ?)', (source[0], source_digest))
             self.generation, self.plan = generation, plan
             self.completed_generation = None
             self.last_error = {}
@@ -147,22 +151,22 @@ class Delivery:
 
     def _record(self, batch_id, generation, amounts, state):
         with sqlite3.connect(self.path) as connection:
-            connection.execute('INSERT INTO delivery_batches (batch_id, generation, amounts, state) VALUES (?, ?, ?, ?)',
+            connection.execute(f'INSERT INTO {self.tables.batches} (batch_id, generation, amounts, state) VALUES (?, ?, ?, ?)',
                                (batch_id, generation, json.dumps(amounts), state))
 
     def _finish(self, batch_id, state):
         with sqlite3.connect(self.path) as connection:
-            connection.execute('UPDATE delivery_batches SET state = ? WHERE batch_id = ?', (state, batch_id))
+            connection.execute(f'UPDATE {self.tables.batches} SET state = ? WHERE batch_id = ?', (state, batch_id))
 
     def _uncertain(self):
         with sqlite3.connect(self.path) as connection:
             return [(batch, generation, {int(k): v for k, v in json.loads(values).items()})
                     for batch, generation, values in connection.execute(
-                        "SELECT batch_id, generation, amounts FROM delivery_batches WHERE state IN ('sending', 'uncertain')")]
+                        f"SELECT batch_id, generation, amounts FROM {self.tables.batches} WHERE state IN ('sending', 'uncertain')")]
 
-    async def _call(self, method, *args):
+    async def _call(self, method, *args, **kwargs):
         try:
-            return await asyncio.to_thread(method, *args)
+            return await asyncio.to_thread(method, *args, **kwargs)
         except httpx.HTTPStatusError as error:
             if not self.paced_by_transport:
                 await self.limiter.penalize(error.response.status_code, error.response.headers)
@@ -193,7 +197,7 @@ class Delivery:
                 return False, mismatch
             try:
                 context = RequestContext(self.generation, 'reconcile', may_start=lambda: not self._stopping)
-                actual = await self._call(self.client.get_stocks, sizes, context)
+                actual = await self._call(self.client.get_stocks, sizes, context, **self.stock_route)
             except StockRequestCancelled:
                 return False, mismatch
             except (httpx.HTTPError, ValueError) as error:
@@ -207,20 +211,20 @@ class Delivery:
                     observed = {size: actual[size] for size in sizes if size in amounts and size in actual}
                     if not set(sizes).intersection(amounts):
                         continue
-                    previous = connection.execute('SELECT observed FROM delivery_batches WHERE batch_id = ?', (batch,)).fetchone()[0]
+                    previous = connection.execute(f'SELECT observed FROM {self.tables.batches} WHERE batch_id = ?', (batch,)).fetchone()[0]
                     merged = json.loads(previous) if previous else {}
                     merged.update({str(size): value for size, value in observed.items()})
-                    connection.execute('UPDATE delivery_batches SET checked_at = ?, observed = ? WHERE batch_id = ?',
+                    connection.execute(f'UPDATE {self.tables.batches} SET checked_at = ?, observed = ? WHERE batch_id = ?',
                                        (datetime.now(timezone.utc).isoformat(), json.dumps(merged), batch))
                     for size, value in observed.items():
                         if value != amounts[size] or size in self._sending:
                             continue
-                        row = connection.execute('SELECT contributions FROM stock_attempts WHERE attempt_id = ? AND size_id = ?',
+                        row = connection.execute(f'SELECT contributions FROM {self.tables.attempts} WHERE attempt_id = ? AND size_id = ?',
                                                  (generation, str(size))).fetchone()
                         if row:
                             for barcode, contribution in json.loads(row[0]).items():
                                 if contribution is not None:
-                                    cursor = connection.execute('INSERT OR IGNORE INTO synced_barcodes (barcode, size_id) VALUES (?, ?)', (barcode, str(size)))
+                                    cursor = connection.execute(f'INSERT OR IGNORE INTO {self.tables.barcodes} (barcode, size_id) VALUES (?, ?)', (barcode, str(size)))
                                     history_changed = history_changed or cursor.rowcount > 0
             current = self.plan.amounts if self.plan else {}
             mismatch = any(size in current and size not in self._sending and actual.get(size) != current[size] for size in sizes) or mismatch
@@ -295,7 +299,8 @@ class Delivery:
                 def send_if_allowed():
                     if not may_start():
                         return False
-                    self.client.put_stocks(amounts, RequestContext(generation, batch, may_start=may_start))
+                    self.client.put_stocks(amounts, RequestContext(generation, batch, may_start=may_start),
+                                           **self.stock_route)
                     return True
 
                 if not await self._call(send_if_allowed):

@@ -7,7 +7,7 @@ from urllib.parse import quote, quote_plus
 
 import httpx
 
-from app.config import Settings, WAREHOUSE_ID
+from app.config import ROUND2_WAREHOUSES, Settings, WAREHOUSE_ID
 from app.rate_limit import StockRateLimiter
 
 logger = logging.getLogger('uvicorn.error')
@@ -54,6 +54,10 @@ class LoggingTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         context = request.extensions.get('wb_context')
+        if request.extensions.get('wb_private_request'):
+            response = self._send(request, context)
+            logger.info('WB FBS %s %s: HTTP %d', request.method, self.mask(request.url.path), response.status_code)
+            return response
         logger.info('%s', self.mask(f'WB request context={context!r} method={request.method} url={request.url} headers={list(request.headers.multi_items())!r} body={request.read()!r}'))
         try:
             response = self._send(request, context)
@@ -116,6 +120,8 @@ class WBClient:
                  *, stock_limiter: StockRateLimiter | None = None):
         self.content_url = settings.content_url.rstrip('/')
         self.marketplace_url = settings.marketplace_url.rstrip('/')
+        self.round2_enabled = settings.round2_enabled
+        self.warehouse_ids = set(ROUND2_WAREHOUSES.values()) if settings.round2_enabled else {WAREHOUSE_ID}
         self.stock_limiter = stock_limiter
         self.transport = LoggingTransport(settings.token, transport, stock_limiter)
         self.log_filter = MaskFilter(self.transport.mask)
@@ -137,11 +143,11 @@ class WBClient:
     def __exit__(self, *args):
         self.close()
 
-    def _request(self, method: str, url: str, body: dict, context: RequestContext | None, expected_status: int = 200,
-                 *, stock_request: bool = False):
+    def _request(self, method: str, url: str, body: dict | None, context: RequestContext | None, expected_status: int = 200,
+                 *, stock_request: bool = False, private: bool = False, params=None):
         try:
-            response = self.client.request(method, url, json=body, extensions={
-                'wb_context': context, 'wb_stock_request': stock_request,
+            response = self.client.request(method, url, json=body, params=params, extensions={
+                'wb_context': context, 'wb_stock_request': stock_request, 'wb_private_request': private,
             })
         except httpx.RequestError as error:
             raise type(error)(self.transport.mask(str(error)), request=error.request) from None
@@ -182,9 +188,14 @@ class WBClient:
             except (KeyError, TypeError, ValueError) as error:
                 raise ProtocolError('Некорректный ответ каталога WB') from error
 
-    def get_stocks(self, chrt_ids: list[int], context: RequestContext | None = None) -> dict[int, int]:
+    def _stocks_url(self, warehouse_id):
+        if warehouse_id not in self.warehouse_ids:
+            raise ValueError('Склад отсутствует в списке разрешённых')
+        return self.marketplace_url + f'/api/v3/stocks/{warehouse_id}'
+
+    def get_stocks(self, chrt_ids: list[int], context: RequestContext | None = None, *, warehouse_id=WAREHOUSE_ID) -> dict[int, int]:
         self._validate_ids(chrt_ids)
-        response = self._request('POST', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}', {'chrtIds': chrt_ids},
+        response = self._request('POST', self._stocks_url(warehouse_id), {'chrtIds': chrt_ids},
                                  context, stock_request=True)
         try:
             entries = response.json()['stocks']
@@ -204,13 +215,20 @@ class WBClient:
         except (KeyError, TypeError, ValueError) as error:
             raise ProtocolError('Некорректный ответ остатков WB') from error
 
-    def put_stocks(self, stocks: dict[int, int], context: RequestContext | None = None) -> None:
+    def put_stocks(self, stocks: dict[int, int], context: RequestContext | None = None, *, warehouse_id=WAREHOUSE_ID) -> None:
         self._validate_ids(list(stocks))
         if any(type(amount) is not int or amount < 0 for amount in stocks.values()):
             raise ValueError('Остатки должны быть неотрицательными целыми числами')
-        self._request('PUT', self.marketplace_url + f'/api/v3/stocks/{WAREHOUSE_ID}',
+        self._request('PUT', self._stocks_url(warehouse_id),
                       {'stocks': [{'chrtId': key, 'amount': value} for key, value in stocks.items()]},
                       context, expected_status=204, stock_request=True)
+
+    def fbs_request(self, method, path, body=None, *, status=200, params=None):
+        if not self.round2_enabled:
+            raise ValueError('Операции FBS доступны во втором раунде')
+        response = self._request(method, self.marketplace_url + path, body, RequestContext('fbs'),
+                                 expected_status=status, stock_request=True, private=True, params=params)
+        return response.json() if status != 204 else None
 
     @staticmethod
     def _validate_ids(ids: list[int]) -> None:

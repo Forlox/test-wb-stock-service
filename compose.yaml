@@ -5,6 +5,8 @@ services:
     environment:
       STOCKS_DIR: /exchange
       DATABASE_PATH: /data/service.sqlite3
+      WB_ROUND2_ENABLED: ${WB_ROUND2_ENABLED:-0}
+      WB_ROUND2_STOCKS_SHA256: ${WB_ROUND2_STOCKS_SHA256:-}
     ports:
       - "8000:8000"
     volumes:

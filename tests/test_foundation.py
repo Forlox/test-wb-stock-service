@@ -1,3 +1,4 @@
+import base64
 import sqlite3
 
 import pytest
@@ -27,6 +28,25 @@ def test_settings_and_secret_repr(settings_env, tmp_path):
     settings = load_settings(tmp_path / 'missing.env')
     assert settings.token == settings_env['WB_API_TOKEN']
     assert 'secret-test-marker' not in repr(settings)
+
+
+def test_round2_codes_decode_without_exposing_values(settings_env, monkeypatch, tmp_path):
+    from app.fbs import parse_codes
+
+    monkeypatch.setenv('WB_ROUND2_ENABLED', '1')
+    monkeypatch.setenv('WB_MARKETPLACE_API_URL', 'https://marketplace-api.essentq.ru')
+    monkeypatch.setenv('WB_ROUND2_STOCKS_SHA256', 'a' * 64)
+    code = '010123456789012321synthetic\x1d93checksum'
+    encoded = base64.b64encode(('\ufeff' + code + '\r\n').encode()).decode()
+    monkeypatch.setenv('WB_ROUND2_MARKING_CODES_B64', encoded)
+    settings = load_settings(tmp_path / 'missing.env')
+    assert list(parse_codes(settings.round2_marking_codes).values())[0].value == code
+    assert code not in repr(settings) and encoded not in repr(settings)
+    for invalid in ('', 'invalid!synthetic', base64.b64encode(b'\xff').decode()):
+        monkeypatch.setenv('WB_ROUND2_MARKING_CODES_B64', invalid)
+        with pytest.raises(ConfigurationError) as error:
+            load_settings(tmp_path / 'missing.env')
+        assert invalid not in str(error.value) if invalid else True
 
 
 def test_missing_setting(settings_env, monkeypatch, tmp_path):
