@@ -46,6 +46,19 @@ def test_fbs_observes_matching_orders_before_first_mytishchi_put(tmp_path):
         assert db.execute('SELECT count(*) FROM fbs_orders').fetchone()[0] == 0
 
 
+def test_missing_codes_file_is_reported_without_mutation(tmp_path):
+    class WB:
+        def fbs_request(self, method, path):
+            assert (method, path) == ('GET', '/api/v3/orders/new')
+            return {'orders': []}
+
+    worker = MarkedOrders(tmp_path / 'service.sqlite3', WB(), tmp_path / 'marking-codes.txt')
+    worker.initialize()
+    worker.poll()
+    assert worker.status['waiting'] == 'FileNotFoundError'
+    assert worker.status['orders'] == []
+
+
 def test_fbs_keeps_one_supply_and_free_code_for_an_incompatible_order(tmp_path):
     class WB:
         def __init__(self):

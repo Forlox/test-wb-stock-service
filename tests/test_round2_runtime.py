@@ -51,8 +51,7 @@ def test_round2_rejects_changed_valid_csv_before_delivery(tmp_path, monkeypatch)
     source.write_text('баркод;склад;остаток\n123;Основной;9\n123;Мытищи;5\n', encoding='utf-8-sig')
     settings = Settings('https://example.test', 'https://example.test', 'https://example.test',
                         'synthetic', tmp_path, tmp_path / 'db.sqlite', .02, .1,
-                        round2_enabled=True, round2_stocks_sha256=digest,
-                        round2_marking_codes='010123456789012321serial')
+                        round2_enabled=True, round2_stocks_sha256=digest)
     initialize_database(settings.database_path)
     runtime = Runtime(settings, client=Marketplace())
     asyncio.run(runtime.tick())
@@ -82,8 +81,8 @@ def test_round2_delivers_same_barcode_independently(tmp_path, monkeypatch):
     class Orders:
         status = {}
 
-        def __init__(self, path, client, *, codes_content, ready):
-            assert codes_content == '010123456789012321serial'
+        def __init__(self, path, client, codes_path, *, ready):
+            assert codes_path == tmp_path / 'marking-codes.txt'
             self.ready = ready
 
         def initialize(self):
@@ -101,14 +100,15 @@ def test_round2_delivers_same_barcode_independently(tmp_path, monkeypatch):
             await asyncio.Future()
 
     monkeypatch.setattr(fbs, 'MarkedOrders', Orders)
-    source = tmp_path / 'stocks.csv'
+    (tmp_path / 'stocks.csv').write_text('invalid default file', encoding='utf-8')
+    source = tmp_path / 'round2.csv'
     source.write_text('баркод;склад;остаток\n123;Основной;8\n123;Мытищи;5\n', encoding='utf-8-sig')
     old = time.time() - 7200
     os.utime(source, (old, old))
     settings = Settings('https://example.test', 'https://example.test', 'https://example.test',
                         'synthetic', tmp_path, tmp_path / 'db.sqlite', .02, .1, round2_enabled=True,
                         round2_stocks_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-                        round2_marking_codes='010123456789012321serial')
+                        round2_stocks_filename='round2.csv')
     initialize_database(settings.database_path)
     with sqlite3.connect(settings.database_path) as connection:
         connection.execute("INSERT INTO synced_barcodes VALUES ('previous', '24')")

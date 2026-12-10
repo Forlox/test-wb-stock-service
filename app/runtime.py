@@ -32,10 +32,9 @@ class Runtime:
     def __init__(self, settings, *, client=None, interval=60, retry_delay=1):
         if settings.round2_enabled and not settings.round2_stocks_sha256:
             raise ConfigurationError('Для второго раунда требуется SHA-256 исходной выгрузки')
-        if settings.round2_enabled and not settings.round2_marking_codes:
-            raise ConfigurationError('Для второго раунда требуются коды маркировки')
         self.settings = settings
-        self.path = settings.stocks_dir / 'stocks.csv'
+        filename = settings.round2_stocks_filename if settings.round2_enabled else 'stocks.csv'
+        self.path = settings.stocks_dir / filename
         limiter = StockRateLimiter(settings.stock_request_interval, settings.stock_429_fallback)
         self.client = client or WBClient(settings, stock_limiter=limiter)
         self.lock = ProcessLock(settings.database_path)
@@ -60,7 +59,7 @@ class Runtime:
             self.mytishchi = Delivery(settings.database_path, self.client, self.allowed, retry_delay=retry_delay,
                                      limiter=limiter, warehouse_id=MYTISHCHI_WAREHOUSE_ID)
             self.orders = MarkedOrders(settings.database_path, self.client,
-                                       codes_content=settings.round2_marking_codes, ready=self.mytishchi_sent)
+                                       settings.stocks_dir / 'marking-codes.txt', ready=self.mytishchi_sent)
 
     def mytishchi_sent(self):
         return self.mytishchi_previously_sent or self.mytishchi.last_response_at is not None

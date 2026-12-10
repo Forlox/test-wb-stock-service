@@ -5,3 +5,5 @@
 .pytest_cache
 __pycache__
 data
+**/marking-codes.txt
+**/коды_маркировки.txt

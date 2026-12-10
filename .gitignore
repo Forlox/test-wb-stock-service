@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+marking-codes.txt
+коды_маркировки.txt
 .venv/
 __pycache__/
 .pytest_cache/

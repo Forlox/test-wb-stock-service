@@ -64,9 +64,8 @@ def read_codes(path: Path) -> dict[str, MarkingCode]:
 
 
 class MarkedOrders:
-    def __init__(self, path, client, codes_path=None, *, codes_content=None, ready=lambda: True, interval=6):
+    def __init__(self, path, client, codes_path, *, ready=lambda: True, interval=6):
         self.path, self.client, self.codes_path = path, client, codes_path
-        self._codes_content = codes_content
         self.ready, self.interval = ready, interval
         self.observed_orders = False
         self.status = {'waiting': WAITING_FOR_STOCKS,
@@ -108,8 +107,7 @@ class MarkedOrders:
             new_orders = self._new_orders(response)
             self.observed_orders = True
             if self.ready():
-                codes = (parse_codes(self._codes_content) if self._codes_content is not None
-                         else read_codes(self.codes_path))
+                codes = read_codes(self.codes_path)
                 held = self._reserve_orders(new_orders, codes)
                 self._process_orders(new_orders, codes)
             else:
